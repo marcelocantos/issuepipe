@@ -1,8 +1,9 @@
 // Copyright 2026 Marcelo Cantos
 // SPDX-License-Identifier: Apache-2.0
 
-// Command issuepipe is a Fly-hosted sqlpipe Master that ingests GitHub App
-// issue webhooks into per-repo SQLite tables (bullseye 🎯T31).
+// Command issuepipe is a Fly-hosted sqlpipe Master that ingests GitHub
+// issue webhooks into per-repo SQLite tables and serves an authorized
+// Replica export API (🎯T31–T32).
 package main
 
 import (
@@ -16,6 +17,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/marcelocantos/issuepipe/internal/api"
+	"github.com/marcelocantos/issuepipe/internal/auth"
 	"github.com/marcelocantos/issuepipe/internal/backfill"
 	"github.com/marcelocantos/issuepipe/internal/config"
 	"github.com/marcelocantos/issuepipe/internal/store"
@@ -29,7 +32,7 @@ func main() {
 	flag.Parse()
 
 	if *showVersion {
-		fmt.Println("issuepipe 0.1.0")
+		fmt.Println("issuepipe 0.2.0")
 		return
 	}
 	if *showHelp {
@@ -69,11 +72,18 @@ func main() {
 		cancel()
 	}
 
+	gh := &auth.GitHub{BaseURL: cfg.GitHubAPI}
 	mux := http.NewServeMux()
 	mux.Handle("/webhook/github", &webhook.Handler{
 		Secret:  cfg.WebhookSecret,
 		Catalog: catalog,
 	})
+	// Strip /v1 prefix is handled inside Handler by expecting full path /v1/...
+	// Mount with a prefix stripper so Handler sees /v1/...
+	mux.Handle("/v1/", http.StripPrefix("", &api.Handler{
+		Catalog: catalog,
+		GitHub:  gh,
+	}))
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok"))
@@ -114,41 +124,40 @@ ENVIRONMENT:
     GITHUB_WEBHOOK_SECRET     Required. HMAC secret for X-Hub-Signature-256
     GITHUB_TOKEN              Optional. Token for cold-start backfill poll
     GITHUB_API                API base (default https://api.github.com)
-    BACKFILL_ON_START         true/false (default true when token set)
+    BACKFILL_ON_START         true/false (default true)
 
 Endpoints:
-    POST /webhook/github      GitHub App issues webhooks
+    POST /webhook/github      Issue webhooks (HMAC)
     GET  /health              Liveness
+    GET  /v1/me               Authenticated user (Bearer GitHub token)
+    GET  /v1/repos            Authorized Master repo ids for the token
+    GET  /v1/repos/{id}/issues  Issue export if token may access repo
 `
 
 const agentGuide = `# issuepipe agent guide
 
-issuepipe is the Stage-1 service for bullseye's GitHub-issues integration
-(🎯T31): a Fly-hosted sqlpipe Master that ingests GitHub App issue webhooks
-into per-repo SQLite tables.
+issuepipe is the Fly Master for bullseye's GitHub-issues path (🎯T31–T32):
+webhooks fill per-repo sqlpipe Masters; Replicas authenticate with a
+GitHub user access token (PAT or App user-to-server). Authorization is
+delegated to GitHub via GET /user and GET /user/repos — no local ACLs.
+
+## Replica surface (documented converge equivalent)
+
+Bearer GitHub token required:
+
+- GET /v1/me
+- GET /v1/repos — intersection of Masters on disk and token-accessible repos
+- GET /v1/repos/{id}/issues — full issue table export; 403 if not authorized
+
+Unauthorized Masters are not listed and return 403 on export so bucket-hash
+style leakage does not apply (per-repo DB isolation).
 
 ## Layout
 
 - cmd/issuepipe — process entry
-- internal/webhook — HMAC verify + issues event upsert
-- internal/store — per-repo SQLite + sqlpipe Master catalog
-- internal/backfill — cold-start GitHub list-issues poll (only reconcile path)
-- internal/config — env config
-
-## Invariants
-
-- Keys are stable GitHub ids (repo id, issue node_id) — never owner/name.
-- Upserts are idempotent under webhook redelivery.
-- One DB file per repo so T32 can authorize at ownership granularity.
-- No steady-state poll: webhooks deliver; backfill only on cold start / lost volume.
-
-## Build
-
-    make test
-    make build   # needs CGO + C++ for sqlpipe
-
-## Related
-
-- bullseye 🎯T31–T35 (integration graph lives in bullseye until fully relocated)
-- sqlpipe Go binding: github.com/marcelocantos/sqlpipe/go/sqlpipe
+- internal/webhook — HMAC verify + upsert
+- internal/store — per-repo SQLite + sqlpipe Master
+- internal/auth — GitHub identity + repo scope
+- internal/api — authorized export
+- internal/backfill — cold-start list-issues poll
 `
