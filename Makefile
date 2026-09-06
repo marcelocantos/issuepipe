@@ -1,7 +1,12 @@
 # Standing invariants for bullseye_convergence / make bullseye.
-.PHONY: bullseye test fmt vet build
+.PHONY: bullseye gate test fmt vet build
 
-bullseye: fmt vet test
+# The delivery gate: the repo's existing oracles on the shipped path.
+# `scripts/hooks/pre-push` runs this before every push and refuses the push
+# when it is red; CI runs the same target after the fact.
+gate: fmt vet test
+
+bullseye: gate
 	@test -z "$$(git status --porcelain)" || { echo "❌ dirty tree:"; git status --porcelain; exit 1; }
 	@echo "✅ clean tree"
 
