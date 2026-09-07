@@ -47,6 +47,27 @@ Webhook endpoint: `POST /webhook/github` with `X-Hub-Signature-256` and
 | `GITHUB_API` | no | `https://api.github.com` | API base |
 | `BACKFILL_ON_START` | no | `true` | Run list-issues poll on boot |
 
+## Container
+
+The runtime image runs as the unprivileged user `issuepipe` (uid/gid 10001),
+not root: the service is internet-facing and holds a GitHub token, and nothing
+it does needs privilege — 8080 is an unprivileged port. Both stages pin
+`ubuntu:24.04` by digest, and the Go toolchain tarball is checked against the
+sha256 published at `https://go.dev/dl/?mode=json&include=all` before it is
+unpacked. `cmd/issuepipe/dockerfile_test.go` enforces all three.
+
+**Volume ownership.** The image chowns `/data` to 10001, but a Fly volume
+mounted at `/data` masks that with its own root-owned root directory. A *fresh*
+volume therefore needs a one-off chown before the non-root process can create
+`repo_<id>.db`:
+
+```bash
+fly ssh console -C 'chown 10001:10001 /data'   # once per new volume
+```
+
+The existing `issuepipe_data` volume needs the same treatment on the first
+deploy that carries this image.
+
 ## License
 
 Apache-2.0
