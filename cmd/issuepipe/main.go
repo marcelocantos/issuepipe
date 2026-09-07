@@ -11,6 +11,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -49,27 +50,37 @@ func main() {
 		log.Fatalf("config: %v", err)
 	}
 
+	srv, shutdown, err := run(cfg, nil)
+	if err != nil {
+		log.Fatalf("start: %v", err)
+	}
+	log.Printf("issuepipe listening on %s (data=%s)", srv.Addr, cfg.DataDir)
+
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
+	<-sig
+	shutdown()
+}
+
+// backfillTimeout bounds the cold-start GitHub poll. It is generous because
+// the poll is paginated over every discovered repo, and non-fatal either way:
+// steady-state delivery is webhook-driven.
+const backfillTimeout = 5 * time.Minute
+
+// shutdownGrace is how long in-flight requests get to finish on SIGTERM.
+const shutdownGrace = 10 * time.Second
+
+// run wires up the process and returns the running server plus a shutdown
+// func. It exists as a seam so the boot ordering can be tested: `main` itself
+// is untestable, and the ordering is the thing that matters here.
+//
+// Pass a non-nil lister to substitute for the GitHub client.
+func run(cfg config.Config, lister backfill.IssueLister) (*http.Server, func(), error) {
 	catalog, err := store.OpenCatalog(cfg.DataDir)
 	if err != nil {
-		log.Fatalf("catalog: %v", err)
-	}
-	defer catalog.Close()
-
-	if cfg.BackfillOnStart && cfg.GitHubToken != "" {
-		runner := &backfill.Runner{
-			Catalog: catalog,
-			Lister: &backfill.GitHubAppClient{
-				BaseURL: cfg.GitHubAPI,
-				Token: func(ctx context.Context, repoID int64) (string, error) {
-					return cfg.GitHubToken, nil
-				},
-			},
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-		if err := runner.RunForDiscovered(ctx); err != nil {
-			log.Printf("backfill (non-fatal): %v", err)
-		}
-		cancel()
+		// The one condition where refusing to serve is correct: without the
+		// catalog every endpoint would answer wrongly.
+		return nil, nil, fmt.Errorf("catalog: %w", err)
 	}
 
 	gh := &auth.GitHub{BaseURL: cfg.GitHubAPI}
@@ -84,30 +95,66 @@ func main() {
 		Catalog: catalog,
 		GitHub:  gh,
 	}))
+	// Unconditional on backfill state: fly.toml points its restart-triggering
+	// http_check at /health, so making it wait on boot work is what turns a
+	// machine cycle into a restart loop. A readiness distinction, if ever
+	// wanted, belongs on a separate /ready.
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok"))
 	})
 
+	// Bind before returning so a port clash is an error, not a silent
+	// background log line, and so the caller can read the resolved address.
+	ln, err := net.Listen("tcp", cfg.ListenAddr)
+	if err != nil {
+		catalog.Close()
+		return nil, nil, fmt.Errorf("listen: %w", err)
+	}
 	srv := &http.Server{
-		Addr:              cfg.ListenAddr,
+		Addr:              ln.Addr().String(),
 		Handler:           mux,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
-
 	go func() {
-		log.Printf("issuepipe listening on %s (data=%s)", cfg.ListenAddr, cfg.DataDir)
-		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			log.Fatalf("listen: %v", err)
+		if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
+			log.Fatalf("serve: %v", err)
 		}
 	}()
 
-	sig := make(chan os.Signal, 1)
-	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
-	<-sig
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	_ = srv.Shutdown(ctx)
+	// Backfill only after the listener is up. It is a reconcile poll over
+	// every discovered repo and can take minutes; running it before the bind
+	// leaves Fly's /health check unanswered, and Fly restarts the machine,
+	// which starts the backfill over — a restart loop, not a slow start.
+	cancelBackfill := func() {}
+	if cfg.BackfillOnStart && (lister != nil || cfg.GitHubToken != "") {
+		if lister == nil {
+			lister = &backfill.GitHubAppClient{
+				BaseURL: cfg.GitHubAPI,
+				Token: func(ctx context.Context, repoID int64) (string, error) {
+					return cfg.GitHubToken, nil
+				},
+			}
+		}
+		runner := &backfill.Runner{Catalog: catalog, Lister: lister}
+		ctx, cancel := context.WithTimeout(context.Background(), backfillTimeout)
+		cancelBackfill = cancel
+		go func() {
+			defer cancel()
+			if err := runner.RunForDiscovered(ctx); err != nil {
+				log.Printf("backfill (non-fatal): %v", err)
+			}
+		}()
+	}
+
+	shutdown := func() {
+		cancelBackfill()
+		ctx, cancel := context.WithTimeout(context.Background(), shutdownGrace)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+		catalog.Close()
+	}
+	return srv, shutdown, nil
 }
 
 const helpText = `issuepipe — Fly-hosted sqlpipe Master for GitHub issue webhooks
