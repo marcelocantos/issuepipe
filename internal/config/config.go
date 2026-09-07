@@ -17,8 +17,9 @@ type Config struct {
 	DataDir string
 	// WebhookSecret is the GitHub App webhook HMAC secret.
 	WebhookSecret string
-	// BackfillOnStart runs GitHub issue list poll after open (default true
-	// when a token path is configured; false in tests).
+	// BackfillOnStart requests the GitHub issue list poll at boot. FromEnv
+	// defaults it to true; the poll is additionally skipped when GitHubToken
+	// is empty (see cmd/issuepipe).
 	BackfillOnStart bool
 	// GitHubToken is an optional PAT/installation token for backfill.
 	// Production should use App installation tokens (T32); this is v0.

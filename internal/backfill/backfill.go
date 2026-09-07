@@ -30,8 +30,8 @@ type Runner struct {
 	Lister  IssueLister
 }
 
-// RunForDiscoveredRepos every on-disk repo and every currently open
-// repo through the lister and upserts results.
+// RunForDiscovered runs every on-disk repo and every currently open repo
+// through the lister and upserts the results.
 func (r *Runner) RunForDiscovered(ctx context.Context) error {
 	ids, err := r.Catalog.DiscoverRepoIDs()
 	if err != nil {

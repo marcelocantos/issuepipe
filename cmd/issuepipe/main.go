@@ -132,6 +132,10 @@ Endpoints:
     GET  /v1/me               Authenticated user (Bearer GitHub token)
     GET  /v1/repos            Authorized Master repo ids for the token
     GET  /v1/repos/{id}/issues  Issue export if token may access repo
+    GET  /v1/repos/{id}       Alias for the issue export
+
+The /v1 token may be given as "Authorization: Bearer <token>" or as an
+X-GitHub-Token header. Webhook bodies are capped at 1 MiB (413 above that).
 `
 
 const agentGuide = `# issuepipe agent guide
@@ -148,6 +152,9 @@ Bearer GitHub token required:
 - GET /v1/me
 - GET /v1/repos — intersection of Masters on disk and token-accessible repos
 - GET /v1/repos/{id}/issues — full issue table export; 403 if not authorized
+- GET /v1/repos/{id} — alias for the same export
+
+Tokens arrive as "Authorization: Bearer <token>" or "X-GitHub-Token: <token>".
 
 Unauthorized Masters are not listed and return 403 on export so bucket-hash
 style leakage does not apply (per-repo DB isolation).
@@ -160,4 +167,10 @@ style leakage does not apply (per-repo DB isolation).
 - internal/auth — GitHub identity + repo scope
 - internal/api — authorized export
 - internal/backfill — cold-start list-issues poll
+
+## Build and test
+
+CGO_ENABLED=1 is mandatory (sqlpipe is a cgo binding over C++23). Run tests
+with GOWORK=off when the checkout sits under a parent go.work that does not
+list this module: GOWORK=off make test.
 `
