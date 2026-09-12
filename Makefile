@@ -1,4 +1,10 @@
 # Standing invariants for bullseye_convergence / make bullseye.
+#
+# The owner's go.work lists only a handful of modules. Without this, every
+# `go` invocation in this repo fails at setup (`directory prefix . does not
+# contain modules listed in go.work`) and `make test` never runs a test.
+export GOWORK := off
+
 .PHONY: bullseye test fmt vet build
 
 bullseye: fmt vet test
