@@ -1,0 +1,241 @@
+diff --color -ru a/internal/api/handler.go b/internal/api/handler.go
+--- a/internal/api/handler.go	2026-11-23 10:41:58
++++ b/internal/api/handler.go	2026-11-23 10:42:34
+@@ -110,7 +110,11 @@
+ 		return
+ 	}
+ 
+-	repo, err := h.Catalog.Get(repoID)
++	repo, err := h.Catalog.Lookup(repoID)
++	if err == store.ErrNoMaster {
++		writeJSON(w, map[string]any{"repo_id": repoID, "issues": []issueDTO{}})
++		return
++	}
+ 	if err != nil {
+ 		http.Error(w, "store error", http.StatusInternalServerError)
+ 		return
+@@ -141,7 +145,7 @@
+ }
+ 
+ func listAllIssues(repo *store.RepoDB) ([]issueDTO, error) {
+-	res, err := repo.DB.Query(
++	res, err := repo.Query(
+ 		`SELECT issue_node_id, repo_id, repo_node_id, number, title, body, state,
+ 		        labels_json, author_login, html_url, updated_at
+ 		 FROM issues ORDER BY number`,
+diff --color -ru a/internal/backfill/backfill.go b/internal/backfill/backfill.go
+--- a/internal/backfill/backfill.go	2026-11-23 10:41:58
++++ b/internal/backfill/backfill.go	2026-11-23 10:42:34
+@@ -6,6 +6,7 @@
+ import (
+ 	"context"
+ 	"encoding/json"
++	"errors"
+ 	"fmt"
+ 	"log"
+ 	"net/http"
+@@ -49,12 +50,14 @@
+ 			seen[id] = struct{}{}
+ 		}
+ 	}
++	var errs []error
+ 	for _, id := range ids {
+ 		if err := r.RunRepo(ctx, id); err != nil {
+-			return err
++			log.Printf("backfill: %v", err)
++			errs = append(errs, err)
+ 		}
+ 	}
+-	return nil
++	return errors.Join(errs...)
+ }
+ 
+ // RunRepo backfills one repository id.
+@@ -62,6 +65,7 @@
+ 	if r.Lister == nil {
+ 		return fmt.Errorf("backfill: no IssueLister configured")
+ 	}
++	cutoff := time.Now().UTC().Format(time.RFC3339)
+ 	issues, err := r.Lister.ListIssues(ctx, repoID)
+ 	if err != nil {
+ 		return fmt.Errorf("list issues for repo %d: %w", repoID, err)
+@@ -70,13 +74,18 @@
+ 	if err != nil {
+ 		return err
+ 	}
++	keep := make(map[string]struct{}, len(issues))
+ 	for _, issue := range issues {
++		keep[issue.IssueNodeID] = struct{}{}
+ 		if issue.RepoID == 0 {
+ 			issue.RepoID = repoID
+ 		}
+ 		if err := repo.UpsertIssue(issue); err != nil {
+ 			return fmt.Errorf("upsert issue %s: %w", issue.IssueNodeID, err)
+ 		}
++	}
++	if _, err := repo.DeleteUnlisted(keep, cutoff); err != nil {
++		return fmt.Errorf("prune repo %d: %w", repoID, err)
+ 	}
+ 	log.Printf("backfill: repo %d — %d issues upserted", repoID, len(issues))
+ 	return nil
+diff --color -ru a/internal/store/catalog.go b/internal/store/catalog.go
+--- a/internal/store/catalog.go	2026-11-23 10:41:58
++++ b/internal/store/catalog.go	2026-11-23 10:42:34
+@@ -25,6 +25,9 @@
+ 
+ // RepoDB is one repository's SQLite file plus its sqlpipe Master.
+ type RepoDB struct {
++	// mu serialises every use of DB and Master: sqlpipe handles are not
++	// thread-safe (D1).
++	mu     sync.Mutex
+ 	RepoID int64
+ 	Path   string
+ 	DB     *sqlpipe.Database
+@@ -84,6 +87,27 @@
+ 	return r, nil
+ }
+ 
++// ErrNoMaster reports that no Master exists on disk for a repo.
++var ErrNoMaster = fmt.Errorf("no master for repo")
++
++// Lookup returns the RepoDB for repoID only if its file already exists (D8).
++func (c *Catalog) Lookup(repoID int64) (*RepoDB, error) {
++	c.mu.Lock()
++	r, ok := c.repos[repoID]
++	c.mu.Unlock()
++	if ok {
++		return r, nil
++	}
++	path := filepath.Join(c.root, fmt.Sprintf("repo_%d.db", repoID))
++	if _, err := os.Stat(path); err != nil {
++		if os.IsNotExist(err) {
++			return nil, ErrNoMaster
++		}
++		return nil, err
++	}
++	return c.Get(repoID)
++}
++
+ // ListOpen returns a snapshot of currently open repo IDs.
+ func (c *Catalog) ListOpen() []int64 {
+ 	c.mu.Lock()
+@@ -141,6 +165,8 @@
+ //
+ // Upsert is idempotent: redelivery of the same event yields one row.
+ func (r *RepoDB) UpsertIssue(issue Issue) error {
++	r.mu.Lock()
++	defer r.mu.Unlock()
+ 	// Parameterized write on the shared Database, then Master.Flush so
+ 	// the session extension records the change (sqlpipe Go tests use
+ 	// this pattern; Master.Exec has no bind-arg surface).
+@@ -151,7 +177,7 @@
+ ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ ON CONFLICT(issue_node_id) DO UPDATE SET
+   repo_id = excluded.repo_id,
+-  repo_node_id = excluded.repo_node_id,
++  repo_node_id = COALESCE(NULLIF(excluded.repo_node_id, ''), issues.repo_node_id),
+   number = excluded.number,
+   title = excluded.title,
+   body = excluded.body,
+@@ -161,6 +187,7 @@
+   html_url = excluded.html_url,
+   updated_at = excluded.updated_at,
+   raw_json = excluded.raw_json
++WHERE excluded.updated_at >= issues.updated_at
+ `
+ 	if err := r.DB.Exec(q,
+ 		issue.IssueNodeID,
+@@ -184,8 +211,54 @@
+ 	return nil
+ }
+ 
++// DeleteIssue removes an issue (deleted or transferred away, D3/D4).
++func (r *RepoDB) DeleteIssue(issueNodeID string) error {
++	r.mu.Lock()
++	defer r.mu.Unlock()
++	if err := r.DB.Exec(`DELETE FROM issues WHERE issue_node_id = ?`, issueNodeID); err != nil {
++		return err
++	}
++	_, err := r.Master.Flush()
++	return err
++}
++
++// DeleteUnlisted removes rows not in keep whose updated_at is before
++// cutoff (D6). Call only after a complete listing.
++func (r *RepoDB) DeleteUnlisted(keep map[string]struct{}, cutoff string) (int, error) {
++	r.mu.Lock()
++	defer r.mu.Unlock()
++	res, err := r.DB.Query(`SELECT issue_node_id FROM issues WHERE updated_at < ?`, cutoff)
++	if err != nil {
++		return 0, err
++	}
++	n := 0
++	for _, row := range res.Rows {
++		id := asString(row[0])
++		if _, ok := keep[id]; ok {
++			continue
++		}
++		if err := r.DB.Exec(`DELETE FROM issues WHERE issue_node_id = ?`, id); err != nil {
++			return n, err
++		}
++		n++
++	}
++	if _, err := r.Master.Flush(); err != nil {
++		return n, err
++	}
++	return n, nil
++}
++
++// Query runs a read under the repo lock.
++func (r *RepoDB) Query(sql string, args ...any) (sqlpipe.QueryResult, error) {
++	r.mu.Lock()
++	defer r.mu.Unlock()
++	return r.DB.Query(sql, args...)
++}
++
+ // CountIssues returns the number of rows in the issues table.
+ func (r *RepoDB) CountIssues() (int64, error) {
++	r.mu.Lock()
++	defer r.mu.Unlock()
+ 	res, err := r.DB.Query("SELECT COUNT(*) FROM issues")
+ 	if err != nil {
+ 		return 0, err
+@@ -205,6 +278,8 @@
+ 
+ // GetIssue returns one issue by node id, or false if missing.
+ func (r *RepoDB) GetIssue(issueNodeID string) (Issue, bool, error) {
++	r.mu.Lock()
++	defer r.mu.Unlock()
+ 	res, err := r.DB.Query(
+ 		`SELECT issue_node_id, repo_id, repo_node_id, number, title, body, state,
+ 		        labels_json, author_login, html_url, updated_at, raw_json
+diff --color -ru a/internal/webhook/handler.go b/internal/webhook/handler.go
+--- a/internal/webhook/handler.go	2026-11-23 10:41:58
++++ b/internal/webhook/handler.go	2026-11-23 10:42:34
+@@ -4,6 +4,7 @@
+ package webhook
+ 
+ import (
++	"encoding/json"
+ 	"io"
+ 	"log"
+ 	"net/http"
+@@ -77,7 +78,17 @@
+ 		http.Error(w, "store error", http.StatusInternalServerError)
+ 		return
+ 	}
+-	if err := repo.UpsertIssue(*issue); err != nil {
++	var act struct {
++		Action string `json:"action"`
++	}
++	_ = json.Unmarshal(body, &act)
++	if act.Action == "deleted" || act.Action == "transferred" {
++		if err := repo.DeleteIssue(issue.IssueNodeID); err != nil {
++			log.Printf("webhook: delete: %v", err)
++			http.Error(w, "delete error", http.StatusInternalServerError)
++			return
++		}
++	} else if err := repo.UpsertIssue(*issue); err != nil {
+ 		log.Printf("webhook: upsert: %v", err)
+ 		http.Error(w, "upsert error", http.StatusInternalServerError)
+ 		return
