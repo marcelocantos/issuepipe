@@ -1,0 +1,85 @@
+TLC2 Version 2026.11.06.222357 (rev: d8fb231)
+Running breadth-first search Model-Checking with fp 88 and seed 1277363033911348559 with 2 workers on 16 cores with 27300MB heap and 64MB offheap memory [pid: 79903] (Mac OS X 27.2.1 aarch64, Homebrew 21.0.13.0.2 64bit, MSBDiskFPSet, DiskStateQueue).
+Parsing file /Users/marcelo/.t3/worktrees/issuepipe/filler-analysis-2026-11-04fb27339147822b/docs/analysis/_sync/tla/IssueSync.tla
+Parsing file /private/var/folders/fn/8ffdcmbd13lfwzsm2h93xrx00000gn/T/tlc-10276269611394998126/Naturals.tla (jar:file:/Users/marcelo/.vscode/extensions/tlaplus.vscode-ide-2026.11.62235/tools/tla2tools.jar!/tla2sany/StandardModules/Naturals.tla)
+Parsing file /private/var/folders/fn/8ffdcmbd13lfwzsm2h93xrx00000gn/T/tlc-10276269611394998126/_TLCTrace.tla (jar:file:/Users/marcelo/.vscode/extensions/tlaplus.vscode-ide-2026.11.62235/tools/tla2tools.jar!/tla2sany/StandardModules/_TLCTrace.tla)
+Parsing file /private/var/folders/fn/8ffdcmbd13lfwzsm2h93xrx00000gn/T/tlc-10276269611394998126/TLC.tla (jar:file:/Users/marcelo/.vscode/extensions/tlaplus.vscode-ide-2026.11.62235/tools/tla2tools.jar!/tla2sany/StandardModules/TLC.tla)
+Parsing file /private/var/folders/fn/8ffdcmbd13lfwzsm2h93xrx00000gn/T/tlc-10276269611394998126/TLCExt.tla (jar:file:/Users/marcelo/.vscode/extensions/tlaplus.vscode-ide-2026.11.62235/tools/tla2tools.jar!/tla2sany/StandardModules/TLCExt.tla)
+Parsing file /private/var/folders/fn/8ffdcmbd13lfwzsm2h93xrx00000gn/T/tlc-10276269611394998126/Sequences.tla (jar:file:/Users/marcelo/.vscode/extensions/tlaplus.vscode-ide-2026.11.62235/tools/tla2tools.jar!/tla2sany/StandardModules/Sequences.tla)
+Parsing file /private/var/folders/fn/8ffdcmbd13lfwzsm2h93xrx00000gn/T/tlc-10276269611394998126/FiniteSets.tla (jar:file:/Users/marcelo/.vscode/extensions/tlaplus.vscode-ide-2026.11.62235/tools/tla2tools.jar!/tla2sany/StandardModules/FiniteSets.tla)
+Parsing file /private/var/folders/fn/8ffdcmbd13lfwzsm2h93xrx00000gn/T/tlc-10276269611394998126/Integers.tla (jar:file:/Users/marcelo/.vscode/extensions/tlaplus.vscode-ide-2026.11.62235/tools/tla2tools.jar!/tla2sany/StandardModules/Integers.tla)
+Semantic processing of module Naturals
+Semantic processing of module Sequences
+Semantic processing of module FiniteSets
+Semantic processing of module TLC
+Semantic processing of module Integers
+Semantic processing of module TLCExt
+Semantic processing of module _TLCTrace
+Semantic processing of module IssueSync
+Linting of module TLCExt
+Linting of module _TLCTrace
+Linting of module IssueSync
+Starting... (2026-11-23 10:40:53)
+Computing initial states...
+Finished computing initial states: 2 distinct states generated at 2026-11-23 10:40:53.
+Error: Invariant WebhooksConverge is violated.
+Error: The behavior up to this point is:
+State 1: <Initial predicate>
+/\ reconciled = FALSE
+/\ row = [ver |-> 0, present |-> FALSE, tomb |-> FALSE]
+/\ gh = [ver |-> 0, del |-> FALSE]
+/\ crashes = 0
+/\ net = {}
+/\ up = TRUE
+/\ sent = {}
+/\ file = FALSE
+/\ lost = FALSE
+
+State 2: <Edit line 74, col 3 to line 79, col 47 of module IssueSync>
+/\ reconciled = FALSE
+/\ row = [ver |-> 0, present |-> FALSE, tomb |-> FALSE]
+/\ gh = [ver |-> 1, del |-> FALSE]
+/\ crashes = 0
+/\ net = {[ver |-> 1, del |-> FALSE]}
+/\ up = TRUE
+/\ sent = {[ver |-> 1, del |-> FALSE]}
+/\ file = FALSE
+/\ lost = FALSE
+
+State 3: <Edit line 74, col 3 to line 79, col 47 of module IssueSync>
+/\ reconciled = FALSE
+/\ row = [ver |-> 0, present |-> FALSE, tomb |-> FALSE]
+/\ gh = [ver |-> 2, del |-> FALSE]
+/\ crashes = 0
+/\ net = {[ver |-> 1, del |-> FALSE], [ver |-> 2, del |-> FALSE]}
+/\ up = TRUE
+/\ sent = {[ver |-> 1, del |-> FALSE], [ver |-> 2, del |-> FALSE]}
+/\ file = FALSE
+/\ lost = FALSE
+
+State 4: <Deliver([ver |-> 2, del |-> FALSE]) line 106, col 3 to line 110, col 58 of module IssueSync>
+/\ reconciled = FALSE
+/\ row = [ver |-> 2, present |-> TRUE, tomb |-> FALSE]
+/\ gh = [ver |-> 2, del |-> FALSE]
+/\ crashes = 0
+/\ net = {[ver |-> 1, del |-> FALSE]}
+/\ up = TRUE
+/\ sent = {[ver |-> 1, del |-> FALSE], [ver |-> 2, del |-> FALSE]}
+/\ file = TRUE
+/\ lost = FALSE
+
+State 5: <Deliver([ver |-> 1, del |-> FALSE]) line 106, col 3 to line 110, col 58 of module IssueSync>
+/\ reconciled = FALSE
+/\ row = [ver |-> 1, present |-> TRUE, tomb |-> FALSE]
+/\ gh = [ver |-> 2, del |-> FALSE]
+/\ crashes = 0
+/\ net = {}
+/\ up = TRUE
+/\ sent = {[ver |-> 1, del |-> FALSE], [ver |-> 2, del |-> FALSE]}
+/\ file = TRUE
+/\ lost = FALSE
+
+144 states generated, 92 distinct states found, 59 states left on queue.
+The depth of the complete state graph search is 5.
+Finished in 00s at (2026-11-23 10:40:53)
+Trace exploration spec path: ./IssueSync_TTrace_1795390853.tla

@@ -1,0 +1,74 @@
+TLC2 Version 2026.11.06.222357 (rev: d8fb231)
+Running breadth-first search Model-Checking with fp 74 and seed -3347844224860958738 with 2 workers on 16 cores with 27300MB heap and 64MB offheap memory [pid: 81472] (Mac OS X 27.2.1 aarch64, Homebrew 21.0.13.0.2 64bit, MSBDiskFPSet, DiskStateQueue).
+Parsing file /Users/marcelo/.t3/worktrees/issuepipe/filler-analysis-2026-11-04fb27339147822b/docs/analysis/_sync/tla/IssueSync.tla
+Parsing file /private/var/folders/fn/8ffdcmbd13lfwzsm2h93xrx00000gn/T/tlc-16828372388945411832/Naturals.tla (jar:file:/Users/marcelo/.vscode/extensions/tlaplus.vscode-ide-2026.11.62235/tools/tla2tools.jar!/tla2sany/StandardModules/Naturals.tla)
+Parsing file /private/var/folders/fn/8ffdcmbd13lfwzsm2h93xrx00000gn/T/tlc-16828372388945411832/_TLCTrace.tla (jar:file:/Users/marcelo/.vscode/extensions/tlaplus.vscode-ide-2026.11.62235/tools/tla2tools.jar!/tla2sany/StandardModules/_TLCTrace.tla)
+Parsing file /private/var/folders/fn/8ffdcmbd13lfwzsm2h93xrx00000gn/T/tlc-16828372388945411832/TLC.tla (jar:file:/Users/marcelo/.vscode/extensions/tlaplus.vscode-ide-2026.11.62235/tools/tla2tools.jar!/tla2sany/StandardModules/TLC.tla)
+Parsing file /private/var/folders/fn/8ffdcmbd13lfwzsm2h93xrx00000gn/T/tlc-16828372388945411832/TLCExt.tla (jar:file:/Users/marcelo/.vscode/extensions/tlaplus.vscode-ide-2026.11.62235/tools/tla2tools.jar!/tla2sany/StandardModules/TLCExt.tla)
+Parsing file /private/var/folders/fn/8ffdcmbd13lfwzsm2h93xrx00000gn/T/tlc-16828372388945411832/Sequences.tla (jar:file:/Users/marcelo/.vscode/extensions/tlaplus.vscode-ide-2026.11.62235/tools/tla2tools.jar!/tla2sany/StandardModules/Sequences.tla)
+Parsing file /private/var/folders/fn/8ffdcmbd13lfwzsm2h93xrx00000gn/T/tlc-16828372388945411832/FiniteSets.tla (jar:file:/Users/marcelo/.vscode/extensions/tlaplus.vscode-ide-2026.11.62235/tools/tla2tools.jar!/tla2sany/StandardModules/FiniteSets.tla)
+Parsing file /private/var/folders/fn/8ffdcmbd13lfwzsm2h93xrx00000gn/T/tlc-16828372388945411832/Integers.tla (jar:file:/Users/marcelo/.vscode/extensions/tlaplus.vscode-ide-2026.11.62235/tools/tla2tools.jar!/tla2sany/StandardModules/Integers.tla)
+Semantic processing of module Naturals
+Semantic processing of module Sequences
+Semantic processing of module FiniteSets
+Semantic processing of module TLC
+Semantic processing of module Integers
+Semantic processing of module TLCExt
+Semantic processing of module _TLCTrace
+Semantic processing of module IssueSync
+Linting of module TLCExt
+Linting of module _TLCTrace
+Linting of module IssueSync
+Starting... (2026-11-23 10:40:55)
+Computing initial states...
+Finished computing initial states: 2 distinct states generated at 2026-11-23 10:40:55.
+Error: Invariant ReconcileRepairs is violated.
+Error: The behavior up to this point is:
+State 1: <Initial predicate>
+/\ reconciled = FALSE
+/\ row = [ver |-> 0, present |-> FALSE, tomb |-> FALSE]
+/\ gh = [ver |-> 0, del |-> FALSE]
+/\ crashes = 0
+/\ net = {}
+/\ up = TRUE
+/\ sent = {}
+/\ file = FALSE
+/\ lost = FALSE
+
+State 2: <Edit line 74, col 3 to line 79, col 47 of module IssueSync>
+/\ reconciled = FALSE
+/\ row = [ver |-> 0, present |-> FALSE, tomb |-> FALSE]
+/\ gh = [ver |-> 1, del |-> FALSE]
+/\ crashes = 0
+/\ net = {[ver |-> 1, del |-> FALSE]}
+/\ up = TRUE
+/\ sent = {[ver |-> 1, del |-> FALSE]}
+/\ file = FALSE
+/\ lost = FALSE
+
+State 3: <Crash line 120, col 3 to line 122, col 61 of module IssueSync>
+/\ reconciled = FALSE
+/\ row = [ver |-> 0, present |-> FALSE, tomb |-> FALSE]
+/\ gh = [ver |-> 1, del |-> FALSE]
+/\ crashes = 1
+/\ net = {[ver |-> 1, del |-> FALSE]}
+/\ up = FALSE
+/\ sent = {[ver |-> 1, del |-> FALSE]}
+/\ file = FALSE
+/\ lost = FALSE
+
+State 4: <Boot line 136, col 3 to line 140, col 47 of module IssueSync>
+/\ reconciled = TRUE
+/\ row = [ver |-> 0, present |-> FALSE, tomb |-> FALSE]
+/\ gh = [ver |-> 1, del |-> FALSE]
+/\ crashes = 1
+/\ net = {[ver |-> 1, del |-> FALSE]}
+/\ up = TRUE
+/\ sent = {[ver |-> 1, del |-> FALSE]}
+/\ file = FALSE
+/\ lost = FALSE
+
+107 states generated, 77 distinct states found, 51 states left on queue.
+The depth of the complete state graph search is 5.
+Finished in 00s at (2026-11-23 10:40:55)
+Trace exploration spec path: ./IssueSync_TTrace_1795390855.tla
