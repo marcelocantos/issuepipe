@@ -6,10 +6,12 @@ package backfill
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"time"
 
@@ -49,12 +51,16 @@ func (r *Runner) RunForDiscovered(ctx context.Context) error {
 			seen[id] = struct{}{}
 		}
 	}
+	// Numeric order makes "a later repo" deterministic. One list error
+	// must not skip the repos after it; the error is still returned.
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	var errs []error
 	for _, id := range ids {
 		if err := r.RunRepo(ctx, id); err != nil {
-			return err
+			errs = append(errs, err)
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 // RunRepo backfills one repository id.
