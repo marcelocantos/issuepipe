@@ -6,7 +6,7 @@ bullseye: fmt vet test
 	@echo "✅ clean tree"
 
 fmt:
-	@gofmt -l . | grep . && exit 1 || echo "✅ fmt"
+	@set -eu; list=$$(mktemp); trap 'rm -f "$$list"' EXIT; gofmt -l . > "$$list"; if test -s "$$list"; then cat "$$list"; exit 1; fi; echo "✅ fmt"
 
 vet:
 	@go vet ./...
