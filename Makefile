@@ -1,4 +1,9 @@
 # Standing invariants for bullseye_convergence / make bullseye.
+#
+# A parent go.work that does not use this module makes `./...` fail, and
+# a replace in that workspace would build a different sqlpipe than go.mod.
+export GOWORK=off
+
 .PHONY: bullseye test fmt vet build
 
 bullseye: fmt vet test
