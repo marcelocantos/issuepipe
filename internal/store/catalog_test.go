@@ -4,6 +4,7 @@
 package store_test
 
 import (
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -134,6 +135,14 @@ func TestDiscoverRepoIDs(t *testing.T) {
 	// Force close so path stays on disk.
 	_ = cat.Close()
 
+	// Sidecars and lookalikes share the "repo_<id>.db" prefix. They are not
+	// catalogs, and scanning them as ids makes backfill open an empty Master.
+	for _, name := range []string{"repo_42.db-wal", "repo_42.db-shm", "repo_42.db.bak", "not_a_repo.db"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
 	cat2, err := store.OpenCatalog(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -145,6 +154,22 @@ func TestDiscoverRepoIDs(t *testing.T) {
 	}
 	if len(ids) != 1 || ids[0] != 42 {
 		t.Fatalf("ids = %v, want [42]", ids)
+	}
+	bakOnly := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bakOnly, "repo_42.db.bak"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	catBak, err := store.OpenCatalog(bakOnly)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer catBak.Close()
+	bakIDs, err := catBak.DiscoverRepoIDs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(bakIDs) != 0 {
+		t.Fatalf("bak-only ids = %v, want none", bakIDs)
 	}
 	// Re-open via Get uses same path.
 	r, err := cat2.Get(42)
