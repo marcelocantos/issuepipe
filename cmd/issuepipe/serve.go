@@ -1,0 +1,95 @@
+// Copyright 2026 Marcelo Cantos
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+import (
+	"context"
+	"fmt"
+	"log"
+	"net"
+	"net/http"
+	"time"
+
+	"github.com/marcelocantos/issuepipe/internal/api"
+	"github.com/marcelocantos/issuepipe/internal/auth"
+	"github.com/marcelocantos/issuepipe/internal/backfill"
+	"github.com/marcelocantos/issuepipe/internal/store"
+	"github.com/marcelocantos/issuepipe/internal/webhook"
+)
+
+// serveArgs is the process boot: catalog, optional cold-start backfill, and
+// the HTTP listener. main and the boot test both call serve so the test
+// executes this order rather than a copied mux.
+type serveArgs struct {
+	ListenAddr    string
+	Catalog       *store.Catalog
+	WebhookSecret string
+	GitHub        *auth.GitHub
+	Runner        *backfill.Runner
+	// BackfillLimit bounds RunForDiscovered. Zero means five minutes.
+	BackfillLimit time.Duration
+}
+
+type listener struct {
+	Server  *http.Server
+	BaseURL string
+}
+
+// serve binds the listener before backfill. A blocked or failing lister
+// must not leave /health and /webhook/github unbound, and a list error
+// is logged rather than fatal.
+func serve(args serveArgs) (*listener, error) {
+	ln, err := listen(args)
+	if err != nil {
+		return nil, err
+	}
+	if args.Runner != nil {
+		go func() {
+			if err := runBackfill(args); err != nil {
+				log.Printf("backfill (non-fatal): %v", err)
+			}
+		}()
+	}
+	return ln, nil
+}
+
+func runBackfill(args serveArgs) error {
+	limit := args.BackfillLimit
+	if limit <= 0 {
+		limit = 5 * time.Minute
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
+	defer cancel()
+	return args.Runner.RunForDiscovered(ctx)
+}
+
+func listen(args serveArgs) (*listener, error) {
+	ln, err := net.Listen("tcp", args.ListenAddr)
+	if err != nil {
+		return nil, fmt.Errorf("listen: %w", err)
+	}
+	mux := http.NewServeMux()
+	mux.Handle("/webhook/github", &webhook.Handler{
+		Secret:  args.WebhookSecret,
+		Catalog: args.Catalog,
+	})
+	mux.Handle("/v1/", http.StripPrefix("", &api.Handler{
+		Catalog: args.Catalog,
+		GitHub:  args.GitHub,
+	}))
+	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	})
+	srv := &http.Server{
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	go func() {
+		if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
+			log.Fatalf("listen: %v", err)
+		}
+	}()
+	return &listener{Server: srv, BaseURL: "http://" + ln.Addr().String()}, nil
+}
