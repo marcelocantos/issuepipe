@@ -112,9 +112,15 @@ func (c *Catalog) DiscoverRepoIDs() ([]int64, error) {
 			continue
 		}
 		var id int64
-		if _, err := fmt.Sscanf(e.Name(), "repo_%d.db", &id); err == nil {
-			ids = append(ids, id)
+		// Sscanf accepts a prefix, so repo_42.db-wal and repo_42.db.bak
+		// scan as 42. Only the canonical file is a catalog.
+		if _, err := fmt.Sscanf(e.Name(), "repo_%d.db", &id); err != nil {
+			continue
 		}
+		if e.Name() != fmt.Sprintf("repo_%d.db", id) {
+			continue
+		}
+		ids = append(ids, id)
 	}
 	return ids, nil
 }
