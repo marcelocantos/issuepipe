@@ -8,7 +8,7 @@ schema_version: 1
 repo: issuepipe
 aspires: 3
 floors:            # per-dimension held-tier ratchet; below floor => DRIFT
-  correctness: 1   # package tests via Makefile; no CI
+  correctness: 1   # package tests via Makefile; CI job is tier 2
   security: 2      # go.sum pin + GitHub secret scanning; no repo scanners
   quality: 2       # make fmt + vet exist; no golangci-lint / CI lint
   deps: 2          # go.sum committed; no Dependabot updates / govulncheck
@@ -39,13 +39,12 @@ items:
 
   - id: correctness.ci
     dim: correctness
-    desc: Tests run on every push/PR in GitHub Actions
-    state: planned
+    desc: Tests run on every push and pull request in GitHub Actions
+    state: present
     cadence: continuous
     enforce: blocking
     tier: 2
-    reason: No .github/workflows; only GitHub's dynamic Dependabot graph job exists. make test is local-only and inherits parent go.work unless GOWORK=off.
-    evidence: {absent: {ci_job: ci.yml#test}}
+    evidence: {ci_job: ci.yml#test}
 
   - id: correctness.fuzzing
     dim: correctness
