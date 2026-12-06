@@ -30,17 +30,21 @@ CREATE TABLE IF NOT EXISTS issues (
 );
 `
 
-// issueColumnsAddedV3 are issues columns added after the table first
-// shipped. CREATE TABLE IF NOT EXISTS leaves an existing table alone, so
+// columnsAdded are columns added after their table first shipped. CREATE TABLE IF NOT EXISTS leaves an existing table alone, so
 // ensureSchema adds any that are missing before the Master starts.
 //
 //   - rev: the repository revision at which this issue or one of its
 //     comments last changed (see repo_meta.revision).
 //   - deleted_at: non-empty once the issue was deleted or transferred
 //     away. The row stays as a tombstone so a late delivery cannot revive it.
-var issueColumnsAddedV3 = []struct{ Name, DDL string }{
-	{"rev", `ALTER TABLE issues ADD COLUMN rev INTEGER NOT NULL DEFAULT 0`},
-	{"deleted_at", `ALTER TABLE issues ADD COLUMN deleted_at TEXT NOT NULL DEFAULT ''`},
+//   - author_association (both tables, 0.5.0): GitHub's OWNER, MEMBER,
+//     COLLABORATOR, CONTRIBUTOR, FIRST_TIME_CONTRIBUTOR, NONE, ..., so a
+//     consumer can tell reports from outsiders apart.
+var columnsAdded = []struct{ Table, Name, DDL string }{
+	{"issues", "rev", `ALTER TABLE issues ADD COLUMN rev INTEGER NOT NULL DEFAULT 0`},
+	{"issues", "deleted_at", `ALTER TABLE issues ADD COLUMN deleted_at TEXT NOT NULL DEFAULT ''`},
+	{"issues", "author_association", `ALTER TABLE issues ADD COLUMN author_association TEXT NOT NULL DEFAULT ''`},
+	{"comments", "author_association", `ALTER TABLE comments ADD COLUMN author_association TEXT NOT NULL DEFAULT ''`},
 }
 
 // CommentsDDL creates the per-repo issue comment table. Business identity

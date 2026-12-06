@@ -140,24 +140,20 @@ func ensureSchema(db *sqlpipe.Database) error {
 	if err := db.Exec(IssuesDDL); err != nil {
 		return fmt.Errorf("issues table: %w", err)
 	}
-	res, err := db.Query(`SELECT name FROM pragma_table_info('issues')`)
-	if err != nil {
-		return fmt.Errorf("read issues columns: %w", err)
+	if err := db.Exec(CommentsDDL); err != nil {
+		return fmt.Errorf("comments table: %w", err)
 	}
-	have := make(map[string]bool, len(res.Rows))
-	for _, row := range res.Rows {
-		have[asString(row[0])] = true
-	}
-	for _, col := range issueColumnsAddedV3 {
-		if have[col.Name] {
+	for _, col := range columnsAdded {
+		res, err := db.Query(`SELECT 1 FROM pragma_table_info(?) WHERE name = ?`, col.Table, col.Name)
+		if err != nil {
+			return fmt.Errorf("read %s columns: %w", col.Table, err)
+		}
+		if len(res.Rows) > 0 {
 			continue
 		}
 		if err := db.Exec(col.DDL); err != nil {
-			return fmt.Errorf("add issues.%s: %w", col.Name, err)
+			return fmt.Errorf("add %s.%s: %w", col.Table, col.Name, err)
 		}
-	}
-	if err := db.Exec(CommentsDDL); err != nil {
-		return fmt.Errorf("comments table: %w", err)
 	}
 	if err := db.Exec(MetaDDL); err != nil {
 		return fmt.Errorf("repo_meta table: %w", err)

@@ -4,14 +4,18 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"strconv"
@@ -20,8 +24,12 @@ import (
 	"time"
 
 	"cloud.google.com/go/firestore"
+	secretmanager "cloud.google.com/go/secretmanager/apiv1"
+	"cloud.google.com/go/secretmanager/apiv1/secretmanagerpb"
 
 	"github.com/marcelocantos/issuepipe/internal/api"
+	"github.com/marcelocantos/issuepipe/internal/backfill"
+	"github.com/marcelocantos/issuepipe/internal/connect"
 	"github.com/marcelocantos/issuepipe/internal/relay"
 	"github.com/marcelocantos/issuepipe/internal/store"
 	"github.com/marcelocantos/issuepipe/internal/webhook"
@@ -35,6 +43,13 @@ type localConfig struct {
 	Repos     map[int64]struct{}
 	Project   string
 	Database  string
+	// Connect (POST /v1/connect) is enabled when IngestURL is set.
+	IngestURL  string
+	ReposFile  string
+	SecretName string
+	// GitHubTokenCmd prints a GitHub token with admin on the repositories
+	// being connected (default "gh auth token").
+	GitHubTokenCmd string
 }
 
 const (
@@ -54,6 +69,11 @@ func localConfigFromEnv() (localConfig, error) {
 		Project:   os.Getenv("ISSUEPIPE_GCP_PROJECT"),
 		Database:  envOr("ISSUEPIPE_FIRESTORE_DB", "issuepipe"),
 		Repos:     map[int64]struct{}{},
+
+		IngestURL:      os.Getenv("ISSUEPIPE_INGEST_URL"),
+		ReposFile:      envOr("ISSUEPIPE_REPOS_FILE", filepath.Join(home, ".config", "issuepipe", "repos.json")),
+		SecretName:     envOr("ISSUEPIPE_SECRET_NAME", "issuepipe-webhook-secret"),
+		GitHubTokenCmd: envOr("ISSUEPIPE_GH_TOKEN_CMD", "gh auth token"),
 	}
 	if c.Project == "" {
 		return c, errors.New("ISSUEPIPE_GCP_PROJECT is required")
@@ -193,14 +213,28 @@ func runLocal() error {
 	}
 	defer client.Close()
 
+	repos, err := connect.OpenRepoSet(cfg.ReposFile, cfg.Repos)
+	if err != nil {
+		return fmt.Errorf("repos: %w", err)
+	}
+	local := &api.LocalAuth{Token: token, Repos: repos.Snapshot}
+	if cfg.IngestURL != "" {
+		sm, err := secretmanager.NewClient(ctx)
+		if err != nil {
+			return fmt.Errorf("secret manager: %w", err)
+		}
+		defer sm.Close()
+		local.Connector = &connector{linker: newLinker(cfg, cat, repos, sm)}
+	}
+
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("ok")) })
-	mux.Handle("/v1/", &api.Handler{Catalog: cat, Local: &api.LocalAuth{Token: token, Repos: cfg.Repos}})
+	mux.Handle("/v1/", &api.Handler{Catalog: cat, Local: local})
 	srv := &http.Server{Addr: cfg.Listen, Handler: mux, ReadHeaderTimeout: 10 * time.Second}
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- srv.ListenAndServe() }()
-	log.Printf("local: serving %s (home=%s, %d repos configured, project=%s database=%s)",
-		cfg.Listen, cfg.Home, len(cfg.Repos), cfg.Project, cfg.Database)
+	log.Printf("local: serving %s (home=%s, %d repos readable, connect=%v, project=%s database=%s)",
+		cfg.Listen, cfg.Home, len(repos.Snapshot()), local.Connector != nil, cfg.Project, cfg.Database)
 
 	listenDone := make(chan error, 1)
 	go func() {
@@ -218,5 +252,109 @@ func runLocal() error {
 	shutdown, stop := context.WithTimeout(context.Background(), 5*time.Second)
 	defer stop()
 	_ = srv.Shutdown(shutdown)
+	return nil
+}
+
+// newLinker assembles connect.Linker from the daemon's pieces.
+func newLinker(cfg localConfig, cat *store.Catalog, repos *connect.RepoSet, sm *secretmanager.Client) *connect.Linker {
+	token := func(ctx context.Context) (string, error) {
+		f := strings.Fields(cfg.GitHubTokenCmd)
+		if len(f) == 0 {
+			return "", errors.New("ISSUEPIPE_GH_TOKEN_CMD is empty")
+		}
+		out, err := exec.CommandContext(ctx, f[0], f[1:]...).Output()
+		if err != nil {
+			return "", fmt.Errorf("%s: %w", cfg.GitHubTokenCmd, err)
+		}
+		tok := strings.TrimSpace(string(out))
+		if tok == "" {
+			return "", fmt.Errorf("%s printed no token", cfg.GitHubTokenCmd)
+		}
+		return tok, nil
+	}
+	return &connect.Linker{
+		GitHub:    &connect.GitHub{Token: token},
+		IngestURL: cfg.IngestURL,
+		Secret: func(ctx context.Context) (string, error) {
+			v, err := sm.AccessSecretVersion(ctx, &secretmanagerpb.AccessSecretVersionRequest{
+				Name: fmt.Sprintf("projects/%s/secrets/%s/versions/latest", cfg.Project, cfg.SecretName),
+			})
+			if err != nil {
+				return "", err
+			}
+			return strings.TrimSpace(string(v.GetPayload().GetData())), nil
+		},
+		Repos: repos,
+		Backfill: func(ctx context.Context, repoID int64) error {
+			r := &backfill.Runner{Catalog: cat, Lister: &backfill.GitHubAppClient{
+				Token: func(ctx context.Context, _ int64) (string, error) { return token(ctx) },
+			}}
+			return r.RunRepo(ctx, repoID)
+		},
+		Revision: func(repoID int64) (int64, error) {
+			repo, err := cat.Lookup(repoID)
+			if errors.Is(err, store.ErrNoRepo) {
+				return 0, nil
+			}
+			if err != nil {
+				return 0, err
+			}
+			return repo.Revision()
+		},
+	}
+}
+
+// connector adapts connect.Linker to api.Connector, mapping its errors to
+// HTTP statuses.
+type connector struct{ linker *connect.Linker }
+
+func (c *connector) Connect(ctx context.Context, repo string) (any, error) {
+	res, err := c.linker.Connect(ctx, repo)
+	switch {
+	case errors.Is(err, connect.ErrBadRepo):
+		return nil, &api.ConnectError{Status: http.StatusBadRequest, Err: err}
+	case errors.Is(err, connect.ErrNotFound):
+		return nil, &api.ConnectError{Status: http.StatusNotFound, Err: err}
+	case errors.Is(err, connect.ErrNotAdmin):
+		return nil, &api.ConnectError{Status: http.StatusForbidden, Err: err}
+	case err != nil:
+		return nil, err
+	}
+	log.Printf("local: connected %s (id %d): hook %s, revision %d", res.Repo, res.RepoID, res.Hook, res.Revision)
+	return res, nil
+}
+
+// runConnect is `issuepipe connect owner/name`: ask the running daemon to
+// connect a repository.
+func runConnect(repo string) error {
+	cfg, err := localConfigFromEnv()
+	if err != nil {
+		return err
+	}
+	b, err := os.ReadFile(cfg.TokenFile)
+	if err != nil {
+		return fmt.Errorf("token file: %w", err)
+	}
+	body, err := json.Marshal(map[string]string{"repo": repo})
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequest(http.MethodPost, "http://"+cfg.Listen+"/v1/connect", bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(string(b)))
+	req.Header.Set("Content-Type", "application/json")
+	const connectTimeout = 5 * time.Minute
+	resp, err := (&http.Client{Timeout: connectTimeout}).Do(req)
+	if err != nil {
+		return fmt.Errorf("is issuepipe local running? %w", err)
+	}
+	defer resp.Body.Close()
+	out, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("connect %s: %d %s", repo, resp.StatusCode, strings.TrimSpace(string(out)))
+	}
+	fmt.Print(string(out))
 	return nil
 }

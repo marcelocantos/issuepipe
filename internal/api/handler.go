@@ -8,9 +8,11 @@
 package api
 
 import (
+	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"io"
 	"log"
 	"net/http"
 	"sort"
@@ -39,9 +41,36 @@ type Handler struct {
 // LocalAuth is single-user authorization for the laptop daemon.
 type LocalAuth struct {
 	Token string
-	// Repos are the repository ids callers may read, whether or not any
-	// delivery for them has arrived yet.
-	Repos map[int64]struct{}
+	// Repos returns the repository ids callers may read, whether or not
+	// any delivery for them has arrived yet. It is called per request, so
+	// a connect takes effect without a restart.
+	Repos func() map[int64]struct{}
+	// Connector, when set, serves POST /v1/connect.
+	Connector Connector
+}
+
+// Connector links a GitHub repository ("owner/name") to the relay and
+// returns a JSON-encodable result.
+type Connector interface {
+	Connect(ctx context.Context, repo string) (any, error)
+}
+
+// ConnectError lets a Connector choose the HTTP status of a failure.
+type ConnectError struct {
+	Status int
+	Err    error
+}
+
+func (e *ConnectError) Error() string { return e.Err.Error() }
+func (e *ConnectError) Unwrap() error { return e.Err }
+
+// FixedRepos is a constant LocalAuth.Repos.
+func FixedRepos(ids ...int64) func() map[int64]struct{} {
+	m := make(map[int64]struct{}, len(ids))
+	for _, id := range ids {
+		m[id] = struct{}{}
+	}
+	return func() map[int64]struct{} { return m }
 }
 
 const defaultMaxWait = 60 * time.Second
@@ -63,7 +92,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
-		user, allowed = auth.User{Login: "local"}, h.Local.Repos
+		user, allowed = auth.User{Login: "local"}, h.Local.Repos()
 	} else {
 		var err error
 		user, allowed, err = h.GitHub.Resolve(r.Context(), token)
@@ -77,6 +106,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case r.Method == http.MethodGet && (path == "/me" || path == "/me/"):
 		writeJSON(w, map[string]any{"id": user.ID, "login": user.Login})
+	case path == "/connect" && h.Local != nil && h.Local.Connector != nil:
+		h.connect(w, r)
 	case r.Method == http.MethodGet && (path == "/repos" || path == "/repos/"):
 		h.listRepos(w, allowed)
 	case r.Method == http.MethodGet && strings.HasPrefix(path, "/repos/"):
@@ -192,28 +223,60 @@ func (h *Handler) repoIssues(w http.ResponseWriter, r *http.Request, path string
 			State:       is.State,
 			LabelsJSON:  is.LabelsJSON,
 			AuthorLogin: is.AuthorLogin,
-			HTMLURL:     is.HTMLURL,
-			UpdatedAt:   is.UpdatedAt,
-			Rev:         is.Rev,
-			Deleted:     is.DeletedAt != "",
-			Comments:    make([]commentDTO, 0, len(is.Comments)),
+
+			AuthorAssociation: is.AuthorAssociation,
+			HTMLURL:           is.HTMLURL,
+			UpdatedAt:         is.UpdatedAt,
+			Rev:               is.Rev,
+			Deleted:           is.DeletedAt != "",
+			Comments:          make([]commentDTO, 0, len(is.Comments)),
 		}
 		for _, c := range is.Comments {
 			dto.Comments = append(dto.Comments, commentDTO{
 				CommentNodeID: c.CommentNodeID,
 				CommentID:     c.CommentID,
 				AuthorLogin:   c.AuthorLogin,
-				Body:          c.Body,
-				HTMLURL:       c.HTMLURL,
-				CreatedAt:     c.CreatedAt,
-				UpdatedAt:     c.UpdatedAt,
-				Deleted:       c.DeletedAt != "",
-				Rev:           c.Rev,
+
+				AuthorAssociation: c.AuthorAssociation,
+				Body:              c.Body,
+				HTMLURL:           c.HTMLURL,
+				CreatedAt:         c.CreatedAt,
+				UpdatedAt:         c.UpdatedAt,
+				Deleted:           c.DeletedAt != "",
+				Rev:               c.Rev,
 			})
 		}
 		out.Issues = append(out.Issues, dto)
 	}
 	writeJSON(w, out)
+}
+
+// connect serves POST /v1/connect {"repo":"owner/name"}.
+func (h *Handler) connect(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	const maxConnectBody = 4 << 10
+	var req struct {
+		Repo string `json:"repo"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, maxConnectBody)).Decode(&req); err != nil || req.Repo == "" {
+		http.Error(w, `body must be {"repo":"owner/name"}`, http.StatusBadRequest)
+		return
+	}
+	res, err := h.Local.Connector.Connect(r.Context(), req.Repo)
+	if err != nil {
+		status := http.StatusBadGateway
+		var ce *ConnectError
+		if errors.As(err, &ce) {
+			status = ce.Status
+		}
+		log.Printf("api: connect %s: %v", req.Repo, err)
+		http.Error(w, err.Error(), status)
+		return
+	}
+	writeJSON(w, res)
 }
 
 // waitForRevision blocks until the repository's revision exceeds after, or
@@ -275,24 +338,28 @@ type issueDTO struct {
 	State       string `json:"state"`
 	LabelsJSON  string `json:"labels_json"`
 	AuthorLogin string `json:"author_login"`
-	HTMLURL     string `json:"html_url"`
-	UpdatedAt   string `json:"updated_at"`
-	Rev         int64  `json:"rev"`
+	// AuthorAssociation is GitHub's author_association (OWNER, MEMBER,
+	// COLLABORATOR, CONTRIBUTOR, FIRST_TIME_CONTRIBUTOR, NONE, ...).
+	AuthorAssociation string `json:"author_association"`
+	HTMLURL           string `json:"html_url"`
+	UpdatedAt         string `json:"updated_at"`
+	Rev               int64  `json:"rev"`
 	// Deleted marks a tombstone: the issue was deleted or transferred away.
 	Deleted  bool         `json:"deleted"`
 	Comments []commentDTO `json:"comments"`
 }
 
 type commentDTO struct {
-	CommentNodeID string `json:"comment_node_id"`
-	CommentID     int64  `json:"comment_id"`
-	AuthorLogin   string `json:"author_login"`
-	Body          string `json:"body"`
-	HTMLURL       string `json:"html_url"`
-	CreatedAt     string `json:"created_at"`
-	UpdatedAt     string `json:"updated_at"`
-	Deleted       bool   `json:"deleted"`
-	Rev           int64  `json:"rev"`
+	CommentNodeID     string `json:"comment_node_id"`
+	CommentID         int64  `json:"comment_id"`
+	AuthorLogin       string `json:"author_login"`
+	AuthorAssociation string `json:"author_association"`
+	Body              string `json:"body"`
+	HTMLURL           string `json:"html_url"`
+	CreatedAt         string `json:"created_at"`
+	UpdatedAt         string `json:"updated_at"`
+	Deleted           bool   `json:"deleted"`
+	Rev               int64  `json:"rev"`
 }
 
 func writeJSON(w http.ResponseWriter, v any) {

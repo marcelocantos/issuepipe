@@ -13,7 +13,7 @@ GitHub webhooks ──► ingest (Cloud Run, scales to zero) ──► Firestore
                           Bullseye etc. ◄── GET /v1 on 127.0.0.1 (long-poll)
 ```
 
-`--version` prints `issuepipe 0.4.0`. Third-party licences: [NOTICE](NOTICE).
+`--version` prints `issuepipe 0.5.0`. Third-party licences: [NOTICE](NOTICE).
 
 ## Relay
 
@@ -45,7 +45,34 @@ GitHub webhooks ──► ingest (Cloud Run, scales to zero) ──► Firestore
 | `ISSUEPIPE_HOME` | `~/.local/share/issuepipe` | `events.db` and `repos/repo_<id>.db` |
 | `ISSUEPIPE_LISTEN` | `127.0.0.1:18761` | loopback only |
 | `ISSUEPIPE_TOKEN_FILE` | `~/.config/issuepipe/local-token` | bearer token for `/v1`; created 0600 on first run, refused if group/world readable |
-| `ISSUEPIPE_REPOS` | none | comma-separated repository ids `/v1` may serve |
+| `ISSUEPIPE_REPOS` | none | comma-separated repository ids `/v1` may serve, in addition to connected ones |
+| `ISSUEPIPE_INGEST_URL` | none | ingest URL; enables connect |
+| `ISSUEPIPE_REPOS_FILE` | `~/.config/issuepipe/repos.json` | connected repositories |
+| `ISSUEPIPE_SECRET_NAME` | `issuepipe-webhook-secret` | Secret Manager secret for hooks |
+| `ISSUEPIPE_GH_TOKEN_CMD` | `gh auth token` | prints a GitHub token with admin on connected repos |
+
+### Connecting a repository
+
+`issuepipe connect owner/name` (or `POST /v1/connect {"repo":"owner/name"}`
+with the local token) links a repository in one idempotent step:
+
+- It ensures exactly one webhook delivering every event to the ingest, with
+  the Secret Manager secret. It creates one, or refreshes and repoints an
+  existing relay or legacy Fly hook, and removes duplicates.
+- It adds the repository to the readable set, persisted in
+  `~/.config/issuepipe/repos.json`, with no restart needed.
+- It backfills the repository's existing issues and comments, since the relay
+  only carries events from then on.
+
+It returns `{repo_id, repo, revision, hook, duplicates_removed}`. It needs
+`ISSUEPIPE_INGEST_URL` set and a GitHub token with admin on the repository
+(`ISSUEPIPE_GH_TOKEN_CMD`, default `gh auth token`). A repository you cannot
+administer gets 403 and nothing changes. Bullseye calls it for every ledger
+whose remote is on GitHub.
+
+Every issue and comment in the export carries `author_association`
+(`OWNER`, `MEMBER`, `COLLABORATOR`, `CONTRIBUTOR`, `FIRST_TIME_CONTRIBUTOR`,
+`NONE`, ...), so consumers can treat reports from outsiders as untrusted.
 
 In local mode `/v1` takes `Authorization: Bearer <token from the file>`
 instead of a GitHub token, lists exactly the configured repositories, and

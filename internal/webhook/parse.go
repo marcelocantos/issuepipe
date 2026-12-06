@@ -22,7 +22,8 @@ type ghIssue struct {
 	User      struct {
 		Login string `json:"login"`
 	} `json:"user"`
-	Labels []struct {
+	AuthorAssociation string `json:"author_association"`
+	Labels            []struct {
 		Name string `json:"name"`
 	} `json:"labels"`
 	// PullRequest is present when the "issue" is a pull request, which
@@ -57,6 +58,7 @@ type issueCommentEvent struct {
 		User      struct {
 			Login string `json:"login"`
 		} `json:"user"`
+		AuthorAssociation string `json:"author_association"`
 	} `json:"comment"`
 	Repository ghRepository `json:"repository"`
 }
@@ -129,11 +131,13 @@ func ParseCommentDelivery(body []byte) (*CommentDelivery, error) {
 			IssueNodeID:   ev.Issue.NodeID,
 			RepoID:        ev.Repository.ID,
 			AuthorLogin:   ev.Comment.User.Login,
-			Body:          ev.Comment.Body,
-			HTMLURL:       ev.Comment.HTMLURL,
-			CreatedAt:     ev.Comment.CreatedAt,
-			UpdatedAt:     ev.Comment.UpdatedAt,
-			RawJSON:       string(body),
+
+			AuthorAssociation: ev.Comment.AuthorAssociation,
+			Body:              ev.Comment.Body,
+			HTMLURL:           ev.Comment.HTMLURL,
+			CreatedAt:         ev.Comment.CreatedAt,
+			UpdatedAt:         ev.Comment.UpdatedAt,
+			RawJSON:           string(body),
 		},
 	}, nil
 }
@@ -157,8 +161,10 @@ func toStoreIssue(g ghIssue, repo ghRepository, raw []byte) (store.Issue, error)
 		State:       g.State,
 		LabelsJSON:  string(labels),
 		AuthorLogin: g.User.Login,
-		HTMLURL:     g.HTMLURL,
-		UpdatedAt:   g.UpdatedAt,
-		RawJSON:     string(raw),
+
+		AuthorAssociation: g.AuthorAssociation,
+		HTMLURL:           g.HTMLURL,
+		UpdatedAt:         g.UpdatedAt,
+		RawJSON:           string(raw),
 	}, nil
 }

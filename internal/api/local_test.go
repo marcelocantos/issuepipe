@@ -29,7 +29,7 @@ func localHandler(t *testing.T, maxWait time.Duration) (*api.Handler, *store.Cat
 	t.Cleanup(func() { _ = cat.Close() })
 	return &api.Handler{
 		Catalog: cat,
-		Local:   &api.LocalAuth{Token: localToken, Repos: map[int64]struct{}{cvRepo: {}}},
+		Local:   &api.LocalAuth{Token: localToken, Repos: api.FixedRepos(cvRepo)},
 		MaxWait: maxWait,
 	}, cat
 }

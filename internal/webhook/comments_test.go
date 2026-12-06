@@ -33,7 +33,7 @@ func issuePayload(action, title, body, updatedAt string) []byte {
 		"issue": map[string]any{
 			"node_id": testIssueID, "number": 42, "title": title, "body": body,
 			"state": "open", "html_url": "https://github.com/acme/widget/issues/42",
-			"updated_at": updatedAt, "user": map[string]any{"login": "alice"},
+			"updated_at": updatedAt, "user": map[string]any{"login": "alice"}, "author_association": "OWNER",
 			"labels": []map[string]any{{"name": "bug"}},
 		},
 		"repository": map[string]any{"id": testRepoID, "node_id": "R_kgDOABCDxyz"},
@@ -45,7 +45,7 @@ func commentPayload(action, commentNodeID, body, commentUpdatedAt string, onPR b
 	issue := map[string]any{
 		"node_id": testIssueID, "number": 42, "title": "Fix the thing", "body": "details",
 		"state": "open", "html_url": "https://github.com/acme/widget/issues/42",
-		"updated_at": commentUpdatedAt, "user": map[string]any{"login": "alice"},
+		"updated_at": commentUpdatedAt, "user": map[string]any{"login": "alice"}, "author_association": "OWNER",
 		"labels": []map[string]any{{"name": "bug"}},
 	}
 	if onPR {
@@ -58,7 +58,7 @@ func commentPayload(action, commentNodeID, body, commentUpdatedAt string, onPR b
 			"id": 456, "node_id": commentNodeID, "body": body,
 			"html_url":   "https://github.com/acme/widget/issues/42#issuecomment-456",
 			"created_at": "2026-07-11T00:00:10Z", "updated_at": commentUpdatedAt,
-			"user": map[string]any{"login": "bob"},
+			"user": map[string]any{"login": "bob"}, "author_association": "FIRST_TIME_CONTRIBUTOR",
 		},
 		"repository": map[string]any{"id": testRepoID, "node_id": "R_kgDOABCDxyz"},
 	})
@@ -132,13 +132,14 @@ func TestCommentLifecycle(t *testing.T) {
 	}
 	c := is.Comments[0]
 	if c.CommentNodeID != testComment || c.CommentID != 456 || c.IssueNodeID != testIssueID ||
-		c.Body != "it still breaks" || c.AuthorLogin != "bob" || c.Rev != 2 || c.DeletedAt != "" ||
+		c.Body != "it still breaks" || c.AuthorLogin != "bob" || c.AuthorAssociation != "FIRST_TIME_CONTRIBUTOR" ||
+		c.Rev != 2 || c.DeletedAt != "" ||
 		c.HTMLURL != "https://github.com/acme/widget/issues/42#issuecomment-456" {
 		t.Fatalf("stored comment %+v", c)
 	}
 	// The comment delivery bumped the issue's updated_at but must not
 	// replace its issues-event payload or its content.
-	if is.Title != "Fix the thing" || is.RawJSON == "" || is.UpdatedAt != "2026-07-11T00:00:10Z" {
+	if is.Title != "Fix the thing" || is.RawJSON == "" || is.UpdatedAt != "2026-07-11T00:00:10Z" || is.AuthorAssociation != "OWNER" {
 		t.Fatalf("issue after comment %+v", is.Issue)
 	}
 

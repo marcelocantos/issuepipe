@@ -163,3 +163,61 @@ func TestClosedCatalogOpensNothing(t *testing.T) {
 		t.Fatalf("files after Get on closed catalog: %v (err %v)", ids, err)
 	}
 }
+
+// v04CommentsDDL is the comments table as 0.3.0 and 0.4.0 shipped it,
+// before author_association.
+const v04CommentsDDL = `
+CREATE TABLE comments (
+  id INTEGER PRIMARY KEY,
+  comment_node_id TEXT NOT NULL UNIQUE,
+  comment_id INTEGER NOT NULL DEFAULT 0,
+  issue_node_id TEXT NOT NULL,
+  repo_id INTEGER NOT NULL,
+  author_login TEXT NOT NULL DEFAULT '',
+  body TEXT NOT NULL DEFAULT '',
+  html_url TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL DEFAULT '',
+  deleted_at TEXT NOT NULL DEFAULT '',
+  rev INTEGER NOT NULL DEFAULT 0,
+  raw_json TEXT NOT NULL DEFAULT ''
+);
+INSERT INTO comments (comment_node_id, issue_node_id, repo_id, body, created_at, updated_at)
+VALUES ('IC_old', 'I_old', 5, 'from 0.4', '2026-07-01T00:00:00Z', '2026-07-01T00:00:00Z');
+`
+
+func TestOpensV04CommentsTable(t *testing.T) {
+	dir := t.TempDir()
+	db, err := sqlpipe.OpenDatabase(filepath.Join(dir, "repo_5.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec(preV3IssuesDDL + v04CommentsDDL); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	cat, err := store.OpenCatalog(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cat.Close()
+	repo, err := cat.Get(5)
+	if err != nil {
+		t.Fatalf("open 0.4 database: %v", err)
+	}
+	c, ok, err := repo.GetComment("IC_old")
+	if err != nil || !ok || c.Body != "from 0.4" || c.AuthorAssociation != "" {
+		t.Fatalf("old comment %+v ok=%v err=%v", c, ok, err)
+	}
+	// The same comment redelivered with its association records it.
+	changed, err := repo.ApplyComment(store.Issue{}, store.Comment{CommentNodeID: "IC_old", IssueNodeID: "I_old", RepoID: 5,
+		Body: "from 0.4", AuthorAssociation: "NONE", CreatedAt: "2026-07-01T00:00:00Z", UpdatedAt: "2026-07-01T00:00:00Z"})
+	if err != nil || !changed {
+		t.Fatalf("association update: changed=%v err=%v", changed, err)
+	}
+	if c, _, _ := repo.GetComment("IC_old"); c.AuthorAssociation != "NONE" {
+		t.Fatalf("association %q", c.AuthorAssociation)
+	}
+}

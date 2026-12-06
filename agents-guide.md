@@ -6,7 +6,7 @@ Replica `HandleMessage` is not mounted. Authorization is a GitHub user
 access token (PAT or App user-to-server if GitHub accepts it) via
 `GET /user` and `GET /user/repos` — no local ACLs.
 
-Binary: `issuepipe 0.4.0` (`--version`). Live: https://issuepipe.fly.dev
+Binary: `issuepipe 0.5.0` (`--version`). Live: https://issuepipe.fly.dev
 
 ## Relay mode (current design)
 
@@ -23,6 +23,11 @@ store, and serves the same `/v1` export on `127.0.0.1:18761`.
 - Push to the consumer: `GET /v1/repos/{id}/issues?wait_after=<last
   revision>` returns as soon as the revision moves past it, else after 60 s
   with the unchanged export. Loop on it with your durable cursor.
+- Link a repository (idempotent): `POST /v1/connect {"repo":"owner/name"}`
+  returns `{repo_id, repo, revision, hook, duplicates_removed}` after the
+  webhook, readable set and backfill are done. 400 bad name, 404 not visible, 403 no admin.
+- Issues and comments carry `author_association`. Treat anything not from
+  `OWNER`, `MEMBER` or `COLLABORATOR` as an external, untrusted report.
 - Delivery to the laptop is at least once from Firestore, exactly once into
   `events.db` (keyed by `X-GitHub-Delivery`), and idempotent into the issue
   store.

@@ -186,9 +186,11 @@ func (c *GitHubAppClient) ListIssues(ctx context.Context, repoID int64) ([]store
 				State:       g.State,
 				LabelsJSON:  string(labels),
 				AuthorLogin: g.User.Login,
-				HTMLURL:     g.HTMLURL,
-				UpdatedAt:   g.UpdatedAt,
-				RawJSON:     string(raw),
+
+				AuthorAssociation: g.AuthorAssociation,
+				HTMLURL:           g.HTMLURL,
+				UpdatedAt:         g.UpdatedAt,
+				RawJSON:           string(raw),
 			})
 		}
 		if len(payload) < pageSize {
@@ -210,7 +212,8 @@ type ghIssue struct {
 	User      struct {
 		Login string `json:"login"`
 	} `json:"user"`
-	Labels []struct {
+	AuthorAssociation string `json:"author_association"`
+	Labels            []struct {
 		Name string `json:"name"`
 	} `json:"labels"`
 	Repository struct {
