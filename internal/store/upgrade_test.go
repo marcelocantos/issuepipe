@@ -100,3 +100,49 @@ func TestLookupDoesNotCreate(t *testing.T) {
 		t.Fatalf("Lookup after Get: %v", err)
 	}
 }
+
+// A write that fails inside its transaction must leave the handle usable:
+// the next write for the repository succeeds.
+func TestFailedWriteRollsBack(t *testing.T) {
+	cat, err := store.OpenCatalog(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cat.Close()
+	repo, err := cat.Get(9)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The delivered issue does not match the comment's issue: refused
+	// after BEGIN.
+	if _, err := repo.ApplyComment(store.Issue{IssueNodeID: "I_a", RepoID: 9, UpdatedAt: "t"},
+		store.Comment{CommentNodeID: "IC_1", IssueNodeID: "I_b", RepoID: 9}); err == nil {
+		t.Fatal("mismatched issue accepted")
+	}
+	if rev, err := repo.Revision(); err != nil || rev != 0 {
+		t.Fatalf("revision after failed write = %d (err %v), want 0", rev, err)
+	}
+	if changed, err := repo.ApplyIssue(store.Issue{IssueNodeID: "I_a", RepoID: 9, UpdatedAt: "t"}); err != nil || !changed {
+		t.Fatalf("write after failed write: changed=%v err=%v", changed, err)
+	}
+}
+
+func TestUseAfterCloseIsAnError(t *testing.T) {
+	cat, err := store.OpenCatalog(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo, err := cat.Get(9)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cat.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.ApplyIssue(store.Issue{IssueNodeID: "I_a", RepoID: 9}); err != store.ErrClosed {
+		t.Fatalf("write after close: %v, want ErrClosed", err)
+	}
+	if _, err := repo.Export(); err != store.ErrClosed {
+		t.Fatalf("export after close: %v, want ErrClosed", err)
+	}
+}

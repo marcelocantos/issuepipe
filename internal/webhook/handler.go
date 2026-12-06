@@ -57,7 +57,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(`{"ok":true,"event":"ping"}`))
 		return
-	case "issues":
+	case "issues", "":
+		// A missing event header has always been read as an issues event.
 		d, err := ParseIssuesDelivery(body)
 		if err != nil {
 			log.Printf("webhook: parse issues: %v", err)

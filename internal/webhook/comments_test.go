@@ -240,7 +240,7 @@ func TestDeletedAndTransferredIssuesAreTombstones(t *testing.T) {
 			deliver(t, h, issueEvent, issuePayload(action, "Fix the thing", "details", "2026-07-11T00:00:20Z"))
 			exp := exportOf(t, cat)
 			is := exp.Issues[0]
-			if is.DeletedAt == "" || is.Body != "" || is.RawJSON != "" || is.Rev != exp.Revision || exp.Revision != 3 {
+			if is.DeletedAt == "" || is.Title != "" || is.Body != "" || is.RawJSON != "" || is.Rev != exp.Revision || exp.Revision != 3 {
 				t.Fatalf("issue after %s: %+v (revision %d)", action, is.Issue, exp.Revision)
 			}
 			if c := is.Comments[0]; c.DeletedAt == "" || c.Body != "" {
@@ -250,7 +250,7 @@ func TestDeletedAndTransferredIssuesAreTombstones(t *testing.T) {
 			deliver(t, h, issueEvent, issuePayload("edited", "revived?", "x", "2026-07-11T00:00:30Z"))
 			deliver(t, h, commentEvent, commentPayload("created", "IC_late", "late", "2026-07-11T00:00:40Z", false))
 			exp = exportOf(t, cat)
-			if exp.Revision != 3 || exp.Issues[0].Title != "Fix the thing" || len(exp.Issues[0].Comments) != 1 {
+			if exp.Revision != 3 || exp.Issues[0].Title != "" || len(exp.Issues[0].Comments) != 1 {
 				t.Fatalf("tombstone revived after %s: %+v", action, exp)
 			}
 		})
@@ -294,5 +294,22 @@ func TestConcurrentDeliveriesOneRepo(t *testing.T) {
 	}
 	if exp.Revision != 1+workers*perWorker {
 		t.Fatalf("revision = %d, want %d", exp.Revision, 1+workers*perWorker)
+	}
+}
+
+func TestDeleteOfUnseenCommentIsATombstoneThatAdvances(t *testing.T) {
+	cat := openCatalog(t)
+	h := fixedHandler(cat)
+	deliver(t, h, issueEvent, issuePayload("opened", "Fix the thing", "details", "2026-07-11T00:00:00Z"))
+	deliver(t, h, commentEvent, commentPayload("deleted", testComment, "gone", "2026-07-11T00:00:10Z", false))
+	exp := exportOf(t, cat)
+	c := exp.Issues[0].Comments[0]
+	if exp.Revision != 2 || exp.Issues[0].Rev != 2 || c.Rev != 2 || c.DeletedAt == "" || c.Body != "" {
+		t.Fatalf("revision %d issue rev %d comment %+v", exp.Revision, exp.Issues[0].Rev, c)
+	}
+	// The late "created" for it is refused.
+	deliver(t, h, commentEvent, commentPayload("created", testComment, "gone", "2026-07-11T00:00:05Z", false))
+	if exp := exportOf(t, cat); exp.Revision != 2 || exp.Issues[0].Comments[0].DeletedAt == "" {
+		t.Fatalf("tombstone revived: %+v", exp)
 	}
 }

@@ -34,17 +34,17 @@ Unknown flags: Go `flag` default (stderr + exit 2).
 
 | Method + path | Auth | Behaviour | Stability |
 |---------------|------|-----------|-----------|
-| `POST /webhook/github` | `X-Hub-Signature-256: sha256=<hex>` HMAC-SHA256 of raw body | Upsert GitHub `issues` events into `repo_<id>.db` | **Stable** |
+| `POST /webhook/github` | `X-Hub-Signature-256: sha256=<hex>` HMAC-SHA256 of raw body | Store GitHub `issues` (also when the event header is missing) and `issue_comment` events into `repo_<id>.db` under the write rules below; reply `{"ok":true,"changed":<bool>}` | **Stable** (`issue_comment` and `changed`: **Fluid**) |
 | `POST /webhook/github` with `X-GitHub-Event: ping` | HMAC | 200 `{"ok":true,"event":"ping"}` | **Stable** |
-| `POST /webhook/github` with any other non-empty, non-`issues` event | HMAC | 200 `{"ok":true,"ignored":true}` (so GitHub does not retry) | **Stable** |
+| `POST /webhook/github` with any other event, or a comment on a pull request | HMAC | 200 `{"ok":true,"ignored":true}` (so GitHub does not retry) | **Stable** |
 | `GET /health` | none | 200 body `ok` | **Stable** |
 | `GET /v1/me` | Bearer | JSON `{id, login}` | **Fluid** |
 | `GET /v1/repos` | Bearer | JSON `{repos: [<int64>, …]}` | **Fluid** |
-| `GET /v1/repos/{id}/issues` | Bearer | JSON `{repo_id, issues: […]}` | **Fluid** |
+| `GET /v1/repos/{id}/issues` | Bearer | JSON `{repo_id, revision, issues: […]}`; a repo with no deliveries answers an empty export without creating a database | **Fluid** |
 | `GET /v1/repos/{id}` | Bearer | Same export as `…/issues` | **Fluid** (undocumented in `--help`; implemented) |
 
 Webhook rejects: wrong method 405; body over 1 MiB 413; bad/missing HMAC 401;
-unparseable `issues` payload 400. Incomplete issue payloads (missing node
+unparseable `issues` or `issue_comment` payload 400; storage failure 500. Incomplete issue payloads (missing node
 id or repo id) return 200 ignored.
 
 `/v1` rejects: missing token 401; GitHub `/user` failure 401; repo id not
@@ -82,6 +82,21 @@ on-disk row (`raw_json` is stored and omitted here).
 | `author_login` | string | **Fluid** |
 | `html_url` | string | **Fluid** |
 | `updated_at` | string | **Fluid** |
+| `rev` | number: repository revision at which the issue or one of its comments last changed; `0` for rows untouched since v0.2.0 | **Fluid** |
+| `deleted` | bool: tombstone of a deleted or transferred-away issue (body emptied) | **Fluid** |
+| `comments` | array of comment objects, oldest first, tombstones included | **Fluid** |
+
+Top level also carries `revision` (number), which rises by one each time
+stored content in the repository changes. **Fluid.**
+
+Comment object: `comment_node_id`, `comment_id`, `author_login`, `body`,
+`html_url`, `created_at`, `updated_at`, `deleted`, `rev`. **Fluid.**
+
+Write rules (**Fluid**): identity is the node id; an older `updated_at`
+never overwrites a newer row; deletes and transfers leave tombstones that
+no later delivery revives; `revision` and `rev` move only when exported
+content changes, so redelivery is a no-op; deliveries for one repository
+are applied one at a time.
 
 `GET /v1/me` body: `{id: number, login: string}`. **Fluid.**
 
@@ -99,7 +114,7 @@ on-disk row (`raw_json` is stored and omitted here).
 | `BACKFILL_ON_START` | no | `true` (`strconv.ParseBool`) | **Stable** |
 
 Boot: if `BACKFILL_ON_START` is true **and** `GITHUB_TOKEN` is non-empty,
-`RunForDiscovered` runs with a 5-minute timeout **before** `ListenAndServe`.
+`RunForDiscovered` (issues, then comments) runs with a 5-minute timeout after the listener binds.
 **Fluid** (order is current behaviour, not a contract).
 
 ## On-disk Masters
@@ -108,9 +123,10 @@ Boot: if `BACKFILL_ON_START` is true **and** `GITHUB_TOKEN` is non-empty,
 |------|-------|-----------|
 | Path | `{DATA_DIR}/repo_<id>.db` | **Stable** |
 | Engine | sqlpipe Go `Database` + in-process `Master` | **Stable** |
-| Issues DDL | `CREATE TABLE IF NOT EXISTS issues` (INTEGER PK `id`; UNIQUE `issue_node_id`) | **Fluid** (no migrate path) |
-| Columns | `id`, `issue_node_id`, `repo_id`, `repo_node_id`, `number`, `title`, `body`, `state`, `labels_json`, `author_login`, `html_url`, `updated_at`, `raw_json` | **Fluid** |
-| Upsert | `ON CONFLICT(issue_node_id) DO UPDATE` then `Master.Flush` | **Stable** |
+| Issues DDL | `CREATE TABLE IF NOT EXISTS issues` (INTEGER PK `id`; UNIQUE `issue_node_id`); missing `rev` and `deleted_at` columns are added on open | **Fluid** |
+| Columns | `id`, `issue_node_id`, `repo_id`, `repo_node_id`, `number`, `title`, `body`, `state`, `labels_json`, `author_login`, `html_url`, `updated_at`, `raw_json`, `rev`, `deleted_at` | **Fluid** |
+| Other tables | `comments` (UNIQUE `comment_node_id`), `repo_meta` (one row: `revision`) | **Fluid** |
+| Writes | One transaction per delivery under a per-repository lock, then `Master.Flush` | **Stable** |
 
 sqlift auto-migrate is **not** used on open (sqlpipe meta tables would look
 undesired). Additive column changes do not rewrite existing files.

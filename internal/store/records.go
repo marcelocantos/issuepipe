@@ -38,8 +38,9 @@ func (r *RepoDB) ApplyIssue(issue Issue) (bool, error) {
 }
 
 // TombstoneIssue marks an issue deleted (or transferred away from this
-// repository) at time at. Its body, its raw payload and its comments'
-// bodies are cleared; the row stays so a late delivery cannot revive it.
+// repository) at time at. Its title, body, raw payload and its comments'
+// bodies are cleared, since content is often deleted because it was
+// sensitive; the row stays so a late delivery cannot revive it.
 func (r *RepoDB) TombstoneIssue(issue Issue, at string) (bool, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -57,14 +58,14 @@ func (r *RepoDB) TombstoneIssue(issue Issue, at string) (bool, error) {
 		}
 		if !ok {
 			err = r.DB.Exec(`
-INSERT INTO issues (issue_node_id, repo_id, repo_node_id, number, title, state,
+INSERT INTO issues (issue_node_id, repo_id, repo_node_id, number, state,
                     html_url, updated_at, deleted_at, rev)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 				issue.IssueNodeID, issue.RepoID, issue.RepoNodeID, issue.Number,
-				issue.Title, issue.State, issue.HTMLURL, issue.UpdatedAt, at, rev)
+				issue.State, issue.HTMLURL, issue.UpdatedAt, at, rev)
 		} else {
 			err = r.DB.Exec(`
-UPDATE issues SET body = '', raw_json = '', deleted_at = ?, rev = ?,
+UPDATE issues SET title = '', body = '', raw_json = '', deleted_at = ?, rev = ?,
                   updated_at = max(updated_at, ?)
 WHERE issue_node_id = ?`,
 				at, rev, issue.UpdatedAt, issue.IssueNodeID)
@@ -138,8 +139,8 @@ ON CONFLICT(comment_node_id) DO UPDATE SET
 }
 
 // TombstoneComment marks a comment deleted at time at and clears its body.
-// A deletion of a comment never stored is recorded as a tombstone without
-// new activity, so a late "created" redelivery cannot add it.
+// A deletion of a comment never stored is recorded as a tombstone too, so a
+// late "created" redelivery cannot add it.
 func (r *RepoDB) TombstoneComment(parent Issue, c Comment, at string) (bool, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -155,20 +156,20 @@ func (r *RepoDB) TombstoneComment(parent Issue, c Comment, at string) (bool, err
 		if ok && cur.DeletedAt != "" {
 			return false, nil
 		}
-		if !ok {
-			err := r.DB.Exec(`
-INSERT INTO comments (comment_node_id, comment_id, issue_node_id, repo_id, author_login,
-                      html_url, created_at, updated_at, deleted_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-				c.CommentNodeID, c.CommentID, c.IssueNodeID, c.RepoID, c.AuthorLogin,
-				c.HTMLURL, c.CreatedAt, c.UpdatedAt, at)
-			return false, err
-		}
 		rev, err := r.bumpRevisionLocked()
 		if err != nil {
 			return false, err
 		}
-		if err := r.DB.Exec(`
+		if !ok {
+			if err := r.DB.Exec(`
+INSERT INTO comments (comment_node_id, comment_id, issue_node_id, repo_id, author_login,
+                      html_url, created_at, updated_at, deleted_at, rev)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				c.CommentNodeID, c.CommentID, c.IssueNodeID, c.RepoID, c.AuthorLogin,
+				c.HTMLURL, c.CreatedAt, c.UpdatedAt, at, rev); err != nil {
+				return false, fmt.Errorf("insert comment tombstone: %w", err)
+			}
+		} else if err := r.DB.Exec(`
 UPDATE comments SET body = '', raw_json = '', deleted_at = ?, rev = ?
 WHERE comment_node_id = ?`, at, rev, c.CommentNodeID); err != nil {
 			return false, fmt.Errorf("tombstone comment: %w", err)
@@ -196,6 +197,9 @@ type IssueWithComments struct {
 func (r *RepoDB) Export() (Export, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.DB == nil {
+		return Export{}, ErrClosed
+	}
 	rev, err := r.revisionLocked()
 	if err != nil {
 		return Export{}, err
@@ -228,6 +232,9 @@ func (r *RepoDB) Export() (Export, error) {
 func (r *RepoDB) Revision() (int64, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.DB == nil {
+		return 0, ErrClosed
+	}
 	return r.revisionLocked()
 }
 
@@ -236,6 +243,9 @@ func (r *RepoDB) Revision() (int64, error) {
 func (r *RepoDB) CountIssues() (int64, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.DB == nil {
+		return 0, ErrClosed
+	}
 	res, err := r.DB.Query("SELECT COUNT(*) FROM issues")
 	if err != nil {
 		return 0, err
@@ -250,6 +260,9 @@ func (r *RepoDB) CountIssues() (int64, error) {
 func (r *RepoDB) GetIssue(issueNodeID string) (Issue, bool, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.DB == nil {
+		return Issue{}, false, ErrClosed
+	}
 	return r.getIssueLocked(issueNodeID)
 }
 
@@ -257,6 +270,9 @@ func (r *RepoDB) GetIssue(issueNodeID string) (Issue, bool, error) {
 func (r *RepoDB) GetComment(commentNodeID string) (Comment, bool, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.DB == nil {
+		return Comment{}, false, ErrClosed
+	}
 	return r.getCommentLocked(commentNodeID)
 }
 
@@ -265,6 +281,9 @@ func (r *RepoDB) GetComment(commentNodeID string) (Comment, bool, error) {
 func (r *RepoDB) IssueNodeIDByNumber(number int64) (string, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.DB == nil {
+		return "", ErrClosed
+	}
 	res, err := r.DB.Query(`SELECT issue_node_id FROM issues WHERE number = ? ORDER BY id DESC LIMIT 1`, number)
 	if err != nil {
 		return "", err
@@ -276,21 +295,34 @@ func (r *RepoDB) IssueNodeIDByNumber(number int64) (string, error) {
 }
 
 // inTx runs fn in one transaction and flushes the Master after commit, so
-// Replicas see the change and a failed write leaves nothing behind.
-func (r *RepoDB) inTx(fn func() (bool, error)) (bool, error) {
+// Replicas see the change and a failed write leaves nothing behind. The
+// transaction is rolled back on any path that does not commit, including a
+// failed COMMIT and a panic in fn, so the shared handle is never left
+// inside an open transaction.
+func (r *RepoDB) inTx(fn func() (bool, error)) (changed bool, err error) {
+	if r.DB == nil {
+		return false, ErrClosed
+	}
 	if err := r.DB.Exec("BEGIN"); err != nil {
 		return false, err
 	}
-	changed, err := fn()
-	if err != nil {
-		if rbErr := r.DB.Exec("ROLLBACK"); rbErr != nil {
-			return false, fmt.Errorf("%w (rollback: %v)", err, rbErr)
+	committed := false
+	defer func() {
+		if committed {
+			return
 		}
+		if rbErr := r.DB.Exec("ROLLBACK"); rbErr != nil && err != nil {
+			err = fmt.Errorf("%w (rollback: %v)", err, rbErr)
+		}
+	}()
+	changed, err = fn()
+	if err != nil {
 		return false, err
 	}
 	if err := r.DB.Exec("COMMIT"); err != nil {
 		return false, err
 	}
+	committed = true
 	if _, err := r.Master.Flush(); err != nil {
 		return false, fmt.Errorf("master flush: %w", err)
 	}

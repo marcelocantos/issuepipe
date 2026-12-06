@@ -92,6 +92,9 @@ func (c *Catalog) Get(repoID int64) (*RepoDB, error) {
 	return r, nil
 }
 
+// ErrClosed reports use of a repository after the catalog closed it.
+var ErrClosed = errors.New("repo database closed")
+
 // ErrNoRepo reports that no database exists on disk for a repository.
 var ErrNoRepo = errors.New("no database for repo")
 
@@ -189,6 +192,10 @@ func (c *Catalog) DiscoverRepoIDs() ([]int64, error) {
 }
 
 func (r *RepoDB) close() error {
+	// Wait for any write in progress; later calls see the nil handles and
+	// return ErrClosed instead of touching freed cgo state.
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	var first error
 	if r.Master != nil {
 		if err := r.Master.Close(); err != nil && first == nil {
