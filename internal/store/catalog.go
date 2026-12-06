@@ -4,7 +4,9 @@
 package store
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sync"
@@ -21,10 +23,20 @@ type Catalog struct {
 	root string
 	// repos maps GitHub repository numeric id → open store.
 	repos map[int64]*RepoDB
+	// closed is set by Close; Get then refuses to open databases, so work
+	// still running at shutdown (boot backfill, a late handler) cannot
+	// reopen files behind the closed catalog.
+	closed bool
 }
 
 // RepoDB is one repository's SQLite file plus its sqlpipe Master.
 type RepoDB struct {
+	// mu serializes every use of DB and Master. sqlpipe handles are not
+	// safe for concurrent use: two overlapping deliveries for one
+	// repository crashed the process in Master.Flush (sync analysis D1).
+	// Code outside this package must not touch DB or Master while the
+	// server is running; tests may.
+	mu     sync.Mutex
 	RepoID int64
 	Path   string
 	DB     *sqlpipe.Database
@@ -46,6 +58,7 @@ func OpenCatalog(dir string) (*Catalog, error) {
 func (c *Catalog) Close() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.closed = true
 	var first error
 	for id, r := range c.repos {
 		if err := r.close(); err != nil && first == nil {
@@ -60,6 +73,9 @@ func (c *Catalog) Close() error {
 func (c *Catalog) Get(repoID int64) (*RepoDB, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.closed {
+		return nil, ErrClosed
+	}
 	if r, ok := c.repos[repoID]; ok {
 		return r, nil
 	}
@@ -70,9 +86,9 @@ func (c *Catalog) Get(repoID int64) (*RepoDB, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open repo %d db: %w", repoID, err)
 	}
-	if err := db.Exec(IssuesDDL); err != nil {
+	if err := ensureSchema(db); err != nil {
 		_ = db.Close()
-		return nil, fmt.Errorf("ensure issues schema for repo %d: %w", repoID, err)
+		return nil, fmt.Errorf("ensure schema for repo %d: %w", repoID, err)
 	}
 	master, err := sqlpipe.NewMaster(db, sqlpipe.MasterConfig{})
 	if err != nil {
@@ -82,6 +98,65 @@ func (c *Catalog) Get(repoID int64) (*RepoDB, error) {
 	r := &RepoDB{RepoID: repoID, Path: path, DB: db, Master: master}
 	c.repos[repoID] = r
 	return r, nil
+}
+
+// ErrClosed reports use of a repository, or of the catalog, after the
+// catalog was closed.
+var ErrClosed = errors.New("repo database closed")
+
+// ErrNoRepo reports that no database exists on disk for a repository.
+var ErrNoRepo = errors.New("no database for repo")
+
+// Lookup returns the RepoDB for repoID only if its database already exists,
+// and ErrNoRepo otherwise. Readers use it so that reading an export never
+// creates a database (sync analysis D8).
+func (c *Catalog) Lookup(repoID int64) (*RepoDB, error) {
+	c.mu.Lock()
+	r, ok := c.repos[repoID]
+	c.mu.Unlock()
+	if ok {
+		return r, nil
+	}
+	path := filepath.Join(c.root, fmt.Sprintf("repo_%d.db", repoID))
+	if _, err := os.Stat(path); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, ErrNoRepo
+		}
+		return nil, err
+	}
+	return c.Get(repoID)
+}
+
+// ensureSchema creates the tables a repository database needs and adds
+// columns introduced after a table first shipped. It runs before the Master
+// is created, so the Master sees the final schema.
+func ensureSchema(db *sqlpipe.Database) error {
+	if err := db.Exec(IssuesDDL); err != nil {
+		return fmt.Errorf("issues table: %w", err)
+	}
+	res, err := db.Query(`SELECT name FROM pragma_table_info('issues')`)
+	if err != nil {
+		return fmt.Errorf("read issues columns: %w", err)
+	}
+	have := make(map[string]bool, len(res.Rows))
+	for _, row := range res.Rows {
+		have[asString(row[0])] = true
+	}
+	for _, col := range issueColumnsAddedV3 {
+		if have[col.Name] {
+			continue
+		}
+		if err := db.Exec(col.DDL); err != nil {
+			return fmt.Errorf("add issues.%s: %w", col.Name, err)
+		}
+	}
+	if err := db.Exec(CommentsDDL); err != nil {
+		return fmt.Errorf("comments table: %w", err)
+	}
+	if err := db.Exec(MetaDDL); err != nil {
+		return fmt.Errorf("repo_meta table: %w", err)
+	}
+	return nil
 }
 
 // ListOpen returns a snapshot of currently open repo IDs.
@@ -112,14 +187,24 @@ func (c *Catalog) DiscoverRepoIDs() ([]int64, error) {
 			continue
 		}
 		var id int64
-		if _, err := fmt.Sscanf(e.Name(), "repo_%d.db", &id); err == nil {
-			ids = append(ids, id)
+		// Sscanf accepts a prefix, so repo_42.db-wal and repo_42.db.bak
+		// scan as 42. Only the canonical file is a catalog.
+		if _, err := fmt.Sscanf(e.Name(), "repo_%d.db", &id); err != nil {
+			continue
 		}
+		if e.Name() != fmt.Sprintf("repo_%d.db", id) {
+			continue
+		}
+		ids = append(ids, id)
 	}
 	return ids, nil
 }
 
 func (r *RepoDB) close() error {
+	// Wait for any write in progress; later calls see the nil handles and
+	// return ErrClosed instead of touching freed cgo state.
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	var first error
 	if r.Master != nil {
 		if err := r.Master.Close(); err != nil && first == nil {
@@ -134,104 +219,6 @@ func (r *RepoDB) close() error {
 		r.DB = nil
 	}
 	return first
-}
-
-// UpsertIssue inserts or replaces an issue row and flushes the Master
-// changeset queue so Replicas can converge the change.
-//
-// Upsert is idempotent: redelivery of the same event yields one row.
-func (r *RepoDB) UpsertIssue(issue Issue) error {
-	// Parameterized write on the shared Database, then Master.Flush so
-	// the session extension records the change (sqlpipe Go tests use
-	// this pattern; Master.Exec has no bind-arg surface).
-	const q = `
-INSERT INTO issues (
-  issue_node_id, repo_id, repo_node_id, number, title, body, state,
-  labels_json, author_login, html_url, updated_at, raw_json
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-ON CONFLICT(issue_node_id) DO UPDATE SET
-  repo_id = excluded.repo_id,
-  repo_node_id = excluded.repo_node_id,
-  number = excluded.number,
-  title = excluded.title,
-  body = excluded.body,
-  state = excluded.state,
-  labels_json = excluded.labels_json,
-  author_login = excluded.author_login,
-  html_url = excluded.html_url,
-  updated_at = excluded.updated_at,
-  raw_json = excluded.raw_json
-`
-	if err := r.DB.Exec(q,
-		issue.IssueNodeID,
-		issue.RepoID,
-		issue.RepoNodeID,
-		issue.Number,
-		issue.Title,
-		issue.Body,
-		issue.State,
-		issue.LabelsJSON,
-		issue.AuthorLogin,
-		issue.HTMLURL,
-		issue.UpdatedAt,
-		issue.RawJSON,
-	); err != nil {
-		return fmt.Errorf("upsert issue: %w", err)
-	}
-	if _, err := r.Master.Flush(); err != nil {
-		return fmt.Errorf("master flush: %w", err)
-	}
-	return nil
-}
-
-// CountIssues returns the number of rows in the issues table.
-func (r *RepoDB) CountIssues() (int64, error) {
-	res, err := r.DB.Query("SELECT COUNT(*) FROM issues")
-	if err != nil {
-		return 0, err
-	}
-	if len(res.Rows) == 0 {
-		return 0, fmt.Errorf("empty count result")
-	}
-	switch v := res.Rows[0][0].(type) {
-	case int64:
-		return v, nil
-	case float64:
-		return int64(v), nil
-	default:
-		return 0, fmt.Errorf("unexpected count type %T", res.Rows[0][0])
-	}
-}
-
-// GetIssue returns one issue by node id, or false if missing.
-func (r *RepoDB) GetIssue(issueNodeID string) (Issue, bool, error) {
-	res, err := r.DB.Query(
-		`SELECT issue_node_id, repo_id, repo_node_id, number, title, body, state,
-		        labels_json, author_login, html_url, updated_at, raw_json
-		 FROM issues WHERE issue_node_id = ?`,
-		issueNodeID,
-	)
-	if err != nil {
-		return Issue{}, false, err
-	}
-	if len(res.Rows) == 0 {
-		return Issue{}, false, nil
-	}
-	row := res.Rows[0]
-	return Issue{
-		IssueNodeID: asString(row[0]),
-		RepoID:      asInt64(row[1]),
-		RepoNodeID:  asString(row[2]),
-		Number:      asInt64(row[3]),
-		Title:       asString(row[4]),
-		Body:        asString(row[5]),
-		State:       asString(row[6]),
-		LabelsJSON:  asString(row[7]),
-		AuthorLogin: asString(row[8]),
-		HTMLURL:     asString(row[9]),
-		UpdatedAt:   asString(row[10]),
-		RawJSON:     asString(row[11]),
-	}, true, nil
 }
 
 func asString(v any) string {

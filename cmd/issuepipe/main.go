@@ -11,18 +11,15 @@ import (
 	"flag"
 	"fmt"
 	"log"
-	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
 	"time"
 
-	"github.com/marcelocantos/issuepipe/internal/api"
 	"github.com/marcelocantos/issuepipe/internal/auth"
 	"github.com/marcelocantos/issuepipe/internal/backfill"
 	"github.com/marcelocantos/issuepipe/internal/config"
 	"github.com/marcelocantos/issuepipe/internal/store"
-	"github.com/marcelocantos/issuepipe/internal/webhook"
 )
 
 func main() {
@@ -32,7 +29,7 @@ func main() {
 	flag.Parse()
 
 	if *showVersion {
-		fmt.Println("issuepipe 0.2.0")
+		fmt.Println("issuepipe 0.3.0")
 		return
 	}
 	if *showHelp {
@@ -55,8 +52,14 @@ func main() {
 	}
 	defer catalog.Close()
 
+	args := serveArgs{
+		ListenAddr:    cfg.ListenAddr,
+		Catalog:       catalog,
+		WebhookSecret: cfg.WebhookSecret,
+		GitHub:        &auth.GitHub{BaseURL: cfg.GitHubAPI},
+	}
 	if cfg.BackfillOnStart && cfg.GitHubToken != "" {
-		runner := &backfill.Runner{
+		args.Runner = &backfill.Runner{
 			Catalog: catalog,
 			Lister: &backfill.GitHubAppClient{
 				BaseURL: cfg.GitHubAPI,
@@ -65,49 +68,19 @@ func main() {
 				},
 			},
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-		if err := runner.RunForDiscovered(ctx); err != nil {
-			log.Printf("backfill (non-fatal): %v", err)
-		}
-		cancel()
 	}
-
-	gh := &auth.GitHub{BaseURL: cfg.GitHubAPI}
-	mux := http.NewServeMux()
-	mux.Handle("/webhook/github", &webhook.Handler{
-		Secret:  cfg.WebhookSecret,
-		Catalog: catalog,
-	})
-	// Strip /v1 prefix is handled inside Handler by expecting full path /v1/...
-	// Mount with a prefix stripper so Handler sees /v1/...
-	mux.Handle("/v1/", http.StripPrefix("", &api.Handler{
-		Catalog: catalog,
-		GitHub:  gh,
-	}))
-	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("ok"))
-	})
-
-	srv := &http.Server{
-		Addr:              cfg.ListenAddr,
-		Handler:           mux,
-		ReadHeaderTimeout: 10 * time.Second,
+	ln, err := serve(args)
+	if err != nil {
+		log.Fatalf("serve: %v", err)
 	}
-
-	go func() {
-		log.Printf("issuepipe listening on %s (data=%s)", cfg.ListenAddr, cfg.DataDir)
-		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			log.Fatalf("listen: %v", err)
-		}
-	}()
+	log.Printf("issuepipe listening on %s (data=%s)", ln.BaseURL, cfg.DataDir)
 
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
 	<-sig
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	_ = srv.Shutdown(ctx)
+	_ = ln.Server.Shutdown(ctx)
 }
 
 const helpText = `issuepipe — Fly-hosted sqlpipe Master for GitHub issue webhooks
@@ -127,11 +100,12 @@ ENVIRONMENT:
     BACKFILL_ON_START         true/false (default true)
 
 Endpoints:
-    POST /webhook/github      Issue webhooks (HMAC)
+    POST /webhook/github      issues and issue_comment webhooks (HMAC)
     GET  /health              Liveness
     GET  /v1/me               Authenticated user (Bearer GitHub token)
     GET  /v1/repos            Authorized Master repo ids for the token
-    GET  /v1/repos/{id}/issues  Issue export if token may access repo
+    GET  /v1/repos/{id}/issues  Issues with comments, revision and tombstones,
+                              if the token may access the repo
 `
 
 const agentGuide = `# issuepipe agent guide

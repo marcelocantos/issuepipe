@@ -5,6 +5,7 @@ package backfill_test
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/marcelocantos/issuepipe/internal/backfill"
@@ -71,5 +72,68 @@ func TestColdStartBackfillReconstructs(t *testing.T) {
 	}
 	if issue.Title != "from backfill" {
 		t.Fatalf("title = %q", issue.Title)
+	}
+}
+
+// errFirstLister fails the first ListIssues call and returns one issue after that.
+type errFirstLister struct {
+	calls int
+}
+
+func (f *errFirstLister) ListIssues(context.Context, int64) ([]store.Issue, error) {
+	f.calls++
+	if f.calls == 1 {
+		return nil, errors.New("list failed")
+	}
+	return []store.Issue{{
+		IssueNodeID: "I_later",
+		Title:       "kept",
+		State:       "open",
+		LabelsJSON:  "[]",
+		UpdatedAt:   "t",
+		RawJSON:     "{}",
+	}}, nil
+}
+
+func TestRunForDiscoveredContinuesAfterListError(t *testing.T) {
+	dir := t.TempDir()
+	cat, err := store.OpenCatalog(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cat.Close()
+	for _, id := range []int64{10, 20} {
+		if _, err := cat.Get(id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	lister := &errFirstLister{}
+	runner := &backfill.Runner{Catalog: cat, Lister: lister}
+	err = runner.RunForDiscovered(context.Background())
+	if err == nil {
+		t.Fatal("expected the list error to be returned")
+	}
+	if lister.calls != 2 {
+		t.Fatalf("ListIssues calls = %d, want 2 (first error skipped the later repo)", lister.calls)
+	}
+	var found int
+	for _, id := range []int64{10, 20} {
+		repo, err := cat.Get(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		issue, ok, err := repo.GetIssue("I_later")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ok {
+			found++
+			if issue.Title != "kept" {
+				t.Fatalf("title = %q", issue.Title)
+			}
+		}
+	}
+	if found != 1 {
+		t.Fatalf("later repo upserts = %d, want 1", found)
 	}
 }
