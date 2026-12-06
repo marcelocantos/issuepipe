@@ -1,22 +1,63 @@
 # issuepipe
 
-Fly-hosted GitHub-issue ingest: HMAC webhooks for issues and their comments (and optional PAT backfill)
-write per-repo SQLite files that each wrap an in-process **sqlpipe Master**.
-Clients read those tables over **HTTP JSON**, not over sqlpipe’s Replica
-protocol.
-
-`--version` prints `issuepipe 0.3.0`. Third-party licences: [NOTICE](NOTICE).
+GitHub webhook relay to a laptop. Every GitHub event reaches a local store,
+including events sent while the laptop was asleep or offline, with nothing
+of ours running between events.
 
 ```
-Repo webhooks → issuepipe (Fly) → GET /v1 JSON (Bearer GitHub token)
+GitHub webhooks ──► ingest (Cloud Run, scales to zero) ──► Firestore
+                                                              │  realtime listener,
+                                                              ▼  resumes from a cursor
+                    issuepipe local (laptop LaunchAgent) ──► event log + issue store
+                                                              │
+                          Bullseye etc. ◄── GET /v1 on 127.0.0.1 (long-poll)
 ```
 
-Live: https://issuepipe.fly.dev — `/health`, HMAC webhooks, and `/v1` export.
+`--version` prints `issuepipe 0.4.0`. Third-party licences: [NOTICE](NOTICE).
 
-sqlpipe `Master` is constructed per `DATA_DIR/repo_<id>.db` and `Flush`ed
-after each upsert so a future Replica transport could attach. **This process
-does not serve `HandleMessage` or any sqlpipe transport.** 🎯T32 is the
-Bearer-scoped JSON export, not a GitHub App.
+## Relay
+
+- **Ingest** (`cmd/ingest`, Cloud Run service `issuepipe-ingest` in GCP
+  project `marcelocantos-com`, `australia-southeast1`). It verifies
+  `X-Hub-Signature-256`, then stores **any** event type in Firestore
+  database `issuepipe`, collection `deliveries`, as one document per
+  `X-GitHub-Delivery`. A GitHub redelivery is a no-op. Payloads are gzipped.
+  A payload too large for one document is trimmed rather than refused: a
+  `push` loses its `commits` array, and any other event keeps only its
+  identifying fields. The stored body then carries an
+  `issuepipe_truncated` object. Documents expire after 7 days (Firestore
+  TTL on `expire_at`). Deploy with `make deploy-ingest`. The webhook secret
+  is Secret Manager `issuepipe-webhook-secret`.
+- **`issuepipe local`** (laptop). It catches up from its cursor in pages,
+  then holds a Firestore realtime listener, so a delivery arrives within
+  about a second while online. After any outage it resumes from the cursor,
+  re-reading a 5-minute overlap that the event log de-duplicates.
+  - Every delivery goes into the event log (`events.db`).
+  - `issues` and `issue_comment` are also applied to the per-repo issue
+    store under the [write rules](#write-rules).
+  - It serves `/v1` on loopback.
+  - It authenticates to Google with Application Default Credentials.
+
+| Variable (`issuepipe local`) | Default | Meaning |
+|---|---|---|
+| `ISSUEPIPE_GCP_PROJECT` | — (required) | GCP project holding Firestore |
+| `ISSUEPIPE_FIRESTORE_DB` | `issuepipe` | Firestore database |
+| `ISSUEPIPE_HOME` | `~/.local/share/issuepipe` | `events.db` and `repos/repo_<id>.db` |
+| `ISSUEPIPE_LISTEN` | `127.0.0.1:18761` | loopback only |
+| `ISSUEPIPE_TOKEN_FILE` | `~/.config/issuepipe/local-token` | bearer token for `/v1`; created 0600 on first run, refused if group/world readable |
+| `ISSUEPIPE_REPOS` | none | comma-separated repository ids `/v1` may serve |
+
+In local mode `/v1` takes `Authorization: Bearer <token from the file>`
+instead of a GitHub token, lists exactly the configured repositories, and
+serves a configured repository before its first delivery (an empty export at
+revision 0). Unconfigured ids get 403.
+
+`GET /v1/repos/{id}/issues?wait_after=<revision>` (both modes) long-polls.
+It answers with the normal export as soon as the repository's revision
+exceeds `<revision>`, or after 60 seconds either way.
+
+The Fly deployment described below (`issuepipe` with no arguments) is the
+previous design and is being retired.
 
 ## What it serves
 

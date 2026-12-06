@@ -1,12 +1,12 @@
 # Stability
 
 issuepipe is pre-1.0. This catalogue is the public interaction surface of
-the binary that HEAD builds (`issuepipe 0.3.0` from `--version`; tag
-`v0.3.0`). After 1.0, breaking changes to this surface require a major version
+the binary that HEAD builds (`issuepipe 0.4.0` from `--version`; tag
+`v0.4.0`). After 1.0, breaking changes to this surface require a major version
 bump (fork, per project policy). Until then, treat **Fluid** items as
 allowed to change without notice.
 
-Snapshot as of **0.3.0**.
+Snapshot as of **0.4.0**.
 
 ## Not served
 
@@ -24,7 +24,7 @@ issuepipe API today:
 | Flag | Behaviour | Stability |
 |------|-----------|-----------|
 | *(no flags)* | Start the HTTP server | **Stable** |
-| `--version` / `-version` | Print `issuepipe 0.3.0` and exit | **Fluid** (string literal; untagged) |
+| `--version` / `-version` | Print `issuepipe 0.4.0` and exit | **Fluid** (string literal; untagged) |
 | `--help` / `-help` | Print usage and exit | **Stable** |
 | `--help-agent` / `-help-agent` | Print the embedded agent guide and exit | **Fluid** (prose) |
 
@@ -51,6 +51,16 @@ id or repo id) return 200 ignored.
 in the token’s GitHub-visible set **403** (not 404 — existence of an
 unauthorized Master is not leaked); non-integer `{id}` 400; other `/v1`
 paths 404.
+
+## Relay and local mode (0.4.0, all **Fluid**)
+
+| Surface | Behaviour |
+|---------|-----------|
+| `cmd/ingest` `POST /` | Verify `X-Hub-Signature-256`; store any event once per `X-GitHub-Delivery` in Firestore `deliveries` (gzipped body, `event`, `action`, `repo_id`, `repo`, `received_at`, `expire_at`, `truncated`); reply `{"ok":true,"stored":<bool>}`. 401 bad signature; 400 missing event or invalid delivery id; 500 store failure (GitHub then shows the delivery failed) |
+| `cmd/ingest` `GET /health` | `ok` |
+| `issuepipe local` | Follow Firestore from the `events.db` cursor; serve `/v1` on loopback with a local bearer token and `ISSUEPIPE_REPOS` |
+| `?wait_after=<revision>` on `/v1/repos/{id}/issues` | Long-poll: answer when revision > value, else after 60 s; 400 for a negative or non-integer value |
+| `events.db` | `events` table, UNIQUE `delivery_id`, ordered by `received_ns` |
 
 ## `/v1` authentication
 

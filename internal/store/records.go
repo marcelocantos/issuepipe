@@ -32,9 +32,7 @@ func (r *RepoDB) UpsertIssue(issue Issue) error {
 // ApplyIssue stores an issue delivery and reports whether exported content
 // changed.
 func (r *RepoDB) ApplyIssue(issue Issue) (bool, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.inTx(func() (bool, error) { return r.applyIssueLocked(issue) })
+	return r.write(func() (bool, error) { return r.applyIssueLocked(issue) })
 }
 
 // TombstoneIssue marks an issue deleted (or transferred away from this
@@ -42,9 +40,7 @@ func (r *RepoDB) ApplyIssue(issue Issue) (bool, error) {
 // bodies are cleared, since content is often deleted because it was
 // sensitive; the row stays so a late delivery cannot revive it.
 func (r *RepoDB) TombstoneIssue(issue Issue, at string) (bool, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.inTx(func() (bool, error) {
+	return r.write(func() (bool, error) {
 		cur, ok, err := r.getIssueLocked(issue.IssueNodeID)
 		if err != nil {
 			return false, err
@@ -88,9 +84,7 @@ WHERE issue_node_id = ? AND deleted_at = ''`,
 // commented on); it is applied first, under the same rules. A comment on a
 // tombstoned issue is ignored. A changed comment advances its issue's rev.
 func (r *RepoDB) ApplyComment(parent Issue, c Comment) (bool, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.inTx(func() (bool, error) {
+	return r.write(func() (bool, error) {
 		live, err := r.applyParentLocked(parent, c.IssueNodeID)
 		if err != nil || !live {
 			return false, err
@@ -142,9 +136,7 @@ ON CONFLICT(comment_node_id) DO UPDATE SET
 // A deletion of a comment never stored is recorded as a tombstone too, so a
 // late "created" redelivery cannot add it.
 func (r *RepoDB) TombstoneComment(parent Issue, c Comment, at string) (bool, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.inTx(func() (bool, error) {
+	return r.write(func() (bool, error) {
 		live, err := r.applyParentLocked(parent, c.IssueNodeID)
 		if err != nil || !live {
 			return false, err
@@ -292,6 +284,21 @@ func (r *RepoDB) IssueNodeIDByNumber(number int64) (string, error) {
 		return "", nil
 	}
 	return asString(res.Rows[0][0]), nil
+}
+
+// write runs fn as one locked transaction and, when exported content
+// changed, wakes anyone waiting on the repository (Catalog.Changed). The
+// wake happens after r.mu is released: Catalog.Close takes the catalog lock
+// before each repository lock, so taking them in the other order here could
+// deadlock.
+func (r *RepoDB) write(fn func() (bool, error)) (bool, error) {
+	r.mu.Lock()
+	changed, err := r.inTx(fn)
+	r.mu.Unlock()
+	if changed && r.onChange != nil {
+		r.onChange()
+	}
+	return changed, err
 }
 
 // inTx runs fn in one transaction and flushes the Master after commit, so

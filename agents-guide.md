@@ -6,7 +6,26 @@ Replica `HandleMessage` is not mounted. Authorization is a GitHub user
 access token (PAT or App user-to-server if GitHub accepts it) via
 `GET /user` and `GET /user/repos` — no local ACLs.
 
-Binary: `issuepipe 0.3.0` (`--version`). Live: https://issuepipe.fly.dev
+Binary: `issuepipe 0.4.0` (`--version`). Live: https://issuepipe.fly.dev
+
+## Relay mode (current design)
+
+GitHub delivers every event to the Cloud Run ingest (`cmd/ingest`), which
+stores it in Firestore. `issuepipe local` on the laptop follows Firestore
+from a durable cursor into `events.db` (all events) and the per-repo issue
+store, and serves the same `/v1` export on `127.0.0.1:18761`.
+
+- Auth: `Authorization: Bearer $(cat ~/.config/issuepipe/local-token)`.
+  Read the file at request time; never copy the value into config or
+  messages.
+- Readable repositories are exactly `ISSUEPIPE_REPOS`. A configured
+  repository answers before its first event (revision 0); others get 403.
+- Push to the consumer: `GET /v1/repos/{id}/issues?wait_after=<last
+  revision>` returns as soon as the revision moves past it, else after 60 s
+  with the unchanged export. Loop on it with your durable cursor.
+- Delivery to the laptop is at least once from Firestore, exactly once into
+  `events.db` (keyed by `X-GitHub-Delivery`), and idempotent into the issue
+  store.
 
 ## HTTP surface
 

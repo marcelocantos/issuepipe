@@ -8,12 +8,15 @@
 package api
 
 import (
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"log"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/marcelocantos/issuepipe/internal/auth"
 	"github.com/marcelocantos/issuepipe/internal/store"
@@ -22,8 +25,26 @@ import (
 // Handler serves /v1/* Replica APIs.
 type Handler struct {
 	Catalog *store.Catalog
-	GitHub  *auth.GitHub
+	// GitHub authorizes callers by their GitHub token. Unused when Local
+	// is set.
+	GitHub *auth.GitHub
+	// Local, when set, replaces GitHub authorization with a fixed local
+	// bearer token and a configured set of repositories. The laptop daemon
+	// uses it so reads keep working while the laptop is offline.
+	Local *LocalAuth
+	// MaxWait bounds a wait_after long-poll. Default 60s.
+	MaxWait time.Duration
 }
+
+// LocalAuth is single-user authorization for the laptop daemon.
+type LocalAuth struct {
+	Token string
+	// Repos are the repository ids callers may read, whether or not any
+	// delivery for them has arrived yet.
+	Repos map[int64]struct{}
+}
+
+const defaultMaxWait = 60 * time.Second
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	path := strings.TrimPrefix(r.URL.Path, "/v1")
@@ -35,11 +56,22 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "missing bearer token", http.StatusUnauthorized)
 		return
 	}
-	user, allowed, err := h.GitHub.Resolve(r.Context(), token)
-	if err != nil {
-		log.Printf("auth: %v", err)
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
-		return
+	var user auth.User
+	var allowed map[int64]struct{}
+	if h.Local != nil {
+		if subtle.ConstantTimeCompare([]byte(token), []byte(h.Local.Token)) != 1 {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		user, allowed = auth.User{Login: "local"}, h.Local.Repos
+	} else {
+		var err error
+		user, allowed, err = h.GitHub.Resolve(r.Context(), token)
+		if err != nil {
+			log.Printf("auth: %v", err)
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
 	}
 
 	switch {
@@ -55,6 +87,16 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) listRepos(w http.ResponseWriter, allowed map[int64]struct{}) {
+	if h.Local != nil {
+		// Configured repositories are readable before their first delivery.
+		out := make([]int64, 0, len(allowed))
+		for id := range allowed {
+			out = append(out, id)
+		}
+		sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+		writeJSON(w, map[string]any{"repos": out})
+		return
+	}
 	onDisk, err := h.Catalog.DiscoverRepoIDs()
 	if err != nil {
 		http.Error(w, "catalog error", http.StatusInternalServerError)
@@ -110,6 +152,17 @@ func (h *Handler) repoIssues(w http.ResponseWriter, r *http.Request, path string
 		return
 	}
 
+	if v := r.URL.Query().Get("wait_after"); v != "" {
+		after, err := strconv.ParseInt(v, 10, 64)
+		if err != nil || after < 0 {
+			http.Error(w, "bad wait_after", http.StatusBadRequest)
+			return
+		}
+		if !h.waitForRevision(r, repoID, after) {
+			return // client went away
+		}
+	}
+
 	repo, err := h.Catalog.Lookup(repoID)
 	if errors.Is(err, store.ErrNoRepo) {
 		// Authorized, but nothing delivered yet. Reading must not create a
@@ -161,6 +214,46 @@ func (h *Handler) repoIssues(w http.ResponseWriter, r *http.Request, path string
 		out.Issues = append(out.Issues, dto)
 	}
 	writeJSON(w, out)
+}
+
+// waitForRevision blocks until the repository's revision exceeds after, or
+// MaxWait passes, or the client disconnects (false). The caller then answers
+// with the normal export either way, so a long-poll that times out looks
+// exactly like an ordinary read.
+func (h *Handler) waitForRevision(r *http.Request, repoID, after int64) bool {
+	maxWait := h.MaxWait
+	if maxWait <= 0 {
+		maxWait = defaultMaxWait
+	}
+	timer := time.NewTimer(maxWait)
+	defer timer.Stop()
+	for {
+		// Take the channel before reading the revision so a change in
+		// between still wakes us.
+		changed := h.Catalog.Changed(repoID)
+		rev, err := h.revision(repoID)
+		if err != nil || rev > after {
+			return true // the export reports any error
+		}
+		select {
+		case <-changed:
+		case <-timer.C:
+			return true
+		case <-r.Context().Done():
+			return false
+		}
+	}
+}
+
+func (h *Handler) revision(repoID int64) (int64, error) {
+	repo, err := h.Catalog.Lookup(repoID)
+	if errors.Is(err, store.ErrNoRepo) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	return repo.Revision()
 }
 
 // exportDTO is the body of GET /v1/repos/{id}/issues. revision rises by one
