@@ -16,9 +16,12 @@ jobs:
         run: make fmt vet test
         env:
           CGO_ENABLED: "1"
-      - name: install the Firestore emulator
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq google-cloud-cli-firestore-emulator openjdk-21-jre-headless
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: google-github-actions/setup-gcloud@v2
+        with:
+          install_components: cloud-firestore-emulator
       - name: make test-emulator
         run: make test-emulator
