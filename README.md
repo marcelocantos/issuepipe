@@ -13,7 +13,7 @@ GitHub webhooks ──► ingest (Cloud Run, scales to zero) ──► Firestore
                           Bullseye etc. ◄── GET /v1 on 127.0.0.1 (long-poll)
 ```
 
-`--version` prints `issuepipe 0.5.0`. Third-party licences: [NOTICE](NOTICE).
+`--version` prints `issuepipe 0.6.0`. Third-party licences: [NOTICE](NOTICE).
 
 ## Relay
 

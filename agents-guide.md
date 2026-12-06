@@ -6,7 +6,7 @@ Replica `HandleMessage` is not mounted. Authorization is a GitHub user
 access token (PAT or App user-to-server if GitHub accepts it) via
 `GET /user` and `GET /user/repos` — no local ACLs.
 
-Binary: `issuepipe 0.5.0` (`--version`). Live: https://issuepipe.fly.dev
+Binary: `issuepipe 0.6.0` (`--version`). Live: https://issuepipe.fly.dev
 
 ## Relay mode (current design)
 
