@@ -146,3 +146,20 @@ func TestUseAfterCloseIsAnError(t *testing.T) {
 		t.Fatalf("export after close: %v, want ErrClosed", err)
 	}
 }
+
+func TestClosedCatalogOpensNothing(t *testing.T) {
+	dir := t.TempDir()
+	cat, err := store.OpenCatalog(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cat.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cat.Get(3); err != store.ErrClosed {
+		t.Fatalf("Get after Close: %v, want ErrClosed", err)
+	}
+	if ids, err := cat.DiscoverRepoIDs(); err != nil || len(ids) != 0 {
+		t.Fatalf("files after Get on closed catalog: %v (err %v)", ids, err)
+	}
+}

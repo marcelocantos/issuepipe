@@ -23,6 +23,10 @@ type Catalog struct {
 	root string
 	// repos maps GitHub repository numeric id → open store.
 	repos map[int64]*RepoDB
+	// closed is set by Close; Get then refuses to open databases, so work
+	// still running at shutdown (boot backfill, a late handler) cannot
+	// reopen files behind the closed catalog.
+	closed bool
 }
 
 // RepoDB is one repository's SQLite file plus its sqlpipe Master.
@@ -54,6 +58,7 @@ func OpenCatalog(dir string) (*Catalog, error) {
 func (c *Catalog) Close() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.closed = true
 	var first error
 	for id, r := range c.repos {
 		if err := r.close(); err != nil && first == nil {
@@ -68,6 +73,9 @@ func (c *Catalog) Close() error {
 func (c *Catalog) Get(repoID int64) (*RepoDB, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.closed {
+		return nil, ErrClosed
+	}
 	if r, ok := c.repos[repoID]; ok {
 		return r, nil
 	}
@@ -92,7 +100,8 @@ func (c *Catalog) Get(repoID int64) (*RepoDB, error) {
 	return r, nil
 }
 
-// ErrClosed reports use of a repository after the catalog closed it.
+// ErrClosed reports use of a repository, or of the catalog, after the
+// catalog was closed.
 var ErrClosed = errors.New("repo database closed")
 
 // ErrNoRepo reports that no database exists on disk for a repository.
