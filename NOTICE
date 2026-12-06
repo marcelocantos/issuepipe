@@ -18,3 +18,28 @@ github.com/marcelocantos/sqlpipe/go/sqlpipe v0.28.0
 github.com/pierrec/lz4/v4 v4.1.25
   Copyright (c) 2015, Pierre Curto. BSD 3-Clause License.
   https://github.com/pierrec/lz4/blob/v4/LICENSE
+
+Google Cloud client libraries and their dependencies, linked into
+`issuepipe local` and the cloud ingest (cmd/ingest):
+
+Apache License 2.0
+  cloud.google.com/go, cloud.google.com/go/auth,
+  cloud.google.com/go/auth/oauth2adapt, cloud.google.com/go/compute/metadata,
+  cloud.google.com/go/firestore, cloud.google.com/go/longrunning,
+  github.com/go-logr/logr, github.com/go-logr/stdr, github.com/google/s2a-go,
+  github.com/googleapis/enterprise-certificate-proxy,
+  go.opentelemetry.io/auto/sdk, go.opentelemetry.io/contrib (otelgrpc, otelhttp),
+  go.opentelemetry.io/otel (and /log, /metric, /trace),
+  google.golang.org/genproto (and googleapis/api, googleapis/rpc),
+  google.golang.org/grpc
+
+BSD 3-Clause License
+  github.com/googleapis/gax-go/v2, golang.org/x/crypto, golang.org/x/net,
+  golang.org/x/oauth2, golang.org/x/sync, golang.org/x/sys, golang.org/x/text,
+  golang.org/x/time, google.golang.org/api, google.golang.org/protobuf
+
+MIT License
+  github.com/cespare/xxhash/v2, github.com/felixge/httpsnoop
+
+Each module's full licence text is in its source distribution
+(go mod download -json <module> lists the directory).
