@@ -85,8 +85,18 @@ func (r *Runner) RunRepo(ctx context.Context, repoID int64) error {
 		}
 	}
 	log.Printf("backfill: repo %d — %d issues upserted", repoID, len(issues))
+	if cl, ok := r.Lister.(CommentLister); ok {
+		n, err := r.backfillComments(ctx, cl, repo, repoID)
+		if err != nil {
+			return err
+		}
+		log.Printf("backfill: repo %d — %d comments applied", repoID, n)
+	}
 	return nil
 }
+
+// pageSize is GitHub's maximum per_page for list endpoints.
+const pageSize = 100
 
 // GitHubAppClient lists issues for a repository via the GitHub REST API
 // using an installation access token supplier.
@@ -125,7 +135,7 @@ func (c *GitHubAppClient) ListIssues(ctx context.Context, repoID int64) ([]store
 		}
 		q := u.Query()
 		q.Set("state", "all")
-		q.Set("per_page", "100")
+		q.Set("per_page", strconv.Itoa(pageSize))
 		q.Set("page", strconv.Itoa(page))
 		u.RawQuery = q.Encode()
 
@@ -181,7 +191,7 @@ func (c *GitHubAppClient) ListIssues(ctx context.Context, repoID int64) ([]store
 				RawJSON:     string(raw),
 			})
 		}
-		if len(payload) < 100 {
+		if len(payload) < pageSize {
 			break
 		}
 		page++

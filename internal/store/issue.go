@@ -17,4 +17,27 @@ type Issue struct {
 	HTMLURL     string
 	UpdatedAt   string
 	RawJSON     string
+	// Rev and DeletedAt are maintained by the store; callers leave them
+	// zero when writing.
+	Rev       int64
+	DeletedAt string
+}
+
+// Comment is one GitHub issue comment, keyed by its node id and linked to
+// its issue by the issue's node id.
+type Comment struct {
+	CommentNodeID string
+	// CommentID is GitHub's numeric id, used in #issuecomment-<id> anchors.
+	CommentID   int64
+	IssueNodeID string
+	RepoID      int64
+	AuthorLogin string
+	Body        string
+	HTMLURL     string
+	CreatedAt   string
+	UpdatedAt   string
+	RawJSON     string
+	// Rev and DeletedAt are maintained by the store.
+	Rev       int64
+	DeletedAt string
 }

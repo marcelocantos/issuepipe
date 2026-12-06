@@ -100,11 +100,12 @@ ENVIRONMENT:
     BACKFILL_ON_START         true/false (default true)
 
 Endpoints:
-    POST /webhook/github      Issue webhooks (HMAC)
+    POST /webhook/github      issues and issue_comment webhooks (HMAC)
     GET  /health              Liveness
     GET  /v1/me               Authenticated user (Bearer GitHub token)
     GET  /v1/repos            Authorized Master repo ids for the token
-    GET  /v1/repos/{id}/issues  Issue export if token may access repo
+    GET  /v1/repos/{id}/issues  Issues with comments, revision and tombstones,
+                              if the token may access the repo
 `
 
 const agentGuide = `# issuepipe agent guide

@@ -14,29 +14,36 @@ Unauthenticated:
 
 - `GET /health` → `ok`
 - `POST /webhook/github` — `X-Hub-Signature-256: sha256=<hex>` HMAC of the
-  raw body with `GITHUB_WEBHOOK_SECRET`. `X-GitHub-Event: issues` upserts;
-  `ping` and other events return 200 without write.
+  raw body with `GITHUB_WEBHOOK_SECRET`. `X-GitHub-Event: issues` and
+  `issue_comment` are stored under the write rules in README.md (node-id
+  identity, newest `updated_at` wins, tombstones for deletes); the reply is
+  `{"ok":true,"changed":<bool>}`. `ping`, other events and pull request
+  comments return 200 without write.
 
 Bearer GitHub token required (`Authorization: Bearer …` or `X-GitHub-Token`):
 
 - `GET /v1/me` — `{id, login}`
 - `GET /v1/repos` — `{repos: [<id>, …]}` intersection of Masters on disk
   (and currently open) with token-accessible GitHub repos
-- `GET /v1/repos/{id}/issues` — `{repo_id, issues: […]}`; 403 if the token
-  may not access that repo (no 404 leak of unauthorized Masters)
+- `GET /v1/repos/{id}/issues` — `{repo_id, revision, issues: […]}`; 403 if
+  the token may not access that repo (no 404 leak of unauthorized Masters)
 
 Missing/invalid token → 401. This JSON export is the documented converge
 *equivalent* for issue tables, not sqlpipe’s replica wire.
 
 Issue objects: `issue_node_id`, `repo_id`, `repo_node_id`, `number`,
 `title`, `body`, `state`, `labels_json`, `author_login`, `html_url`,
-`updated_at`. Disk also stores `raw_json`; export does not return it.
+`updated_at`, `rev`, `deleted`, `comments[]`. Comment objects:
+`comment_node_id`, `comment_id`, `author_login`, `body`, `html_url`,
+`created_at`, `updated_at`, `deleted`, `rev`. `revision` and `rev` advance
+only when stored content changes, so a consumer can treat a higher `rev` as
+new activity. Disk also stores `raw_json`; export does not return it.
 
 ## Layout
 
 - `cmd/issuepipe` — process entry
-- `internal/webhook` — HMAC verify + upsert
+- `internal/webhook` — HMAC verify, parse issues and issue_comment events
 - `internal/store` — per-repo SQLite + sqlpipe Master
 - `internal/auth` — GitHub identity + repo scope
 - `internal/api` — authorized export
-- `internal/backfill` — cold-start list-issues poll (`GITHUB_TOKEN` PAT)
+- `internal/backfill` — cold-start list-issues and list-comments poll (`GITHUB_TOKEN` PAT)

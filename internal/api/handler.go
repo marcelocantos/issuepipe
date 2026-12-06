@@ -9,7 +9,7 @@ package api
 
 import (
 	"encoding/json"
-	"fmt"
+	"errors"
 	"log"
 	"net/http"
 	"strconv"
@@ -110,20 +110,66 @@ func (h *Handler) repoIssues(w http.ResponseWriter, r *http.Request, path string
 		return
 	}
 
-	repo, err := h.Catalog.Get(repoID)
+	repo, err := h.Catalog.Lookup(repoID)
+	if errors.Is(err, store.ErrNoRepo) {
+		// Authorized, but nothing delivered yet. Reading must not create a
+		// database (sync analysis D8).
+		writeJSON(w, exportDTO{RepoID: repoID, Issues: []issueDTO{}})
+		return
+	}
 	if err != nil {
 		http.Error(w, "store error", http.StatusInternalServerError)
 		return
 	}
-	issues, err := listAllIssues(repo)
+	exp, err := repo.Export()
 	if err != nil {
+		log.Printf("api: export repo %d: %v", repoID, err)
 		http.Error(w, "query error", http.StatusInternalServerError)
 		return
 	}
-	writeJSON(w, map[string]any{
-		"repo_id": repoID,
-		"issues":  issues,
-	})
+	out := exportDTO{RepoID: repoID, Revision: exp.Revision, Issues: make([]issueDTO, 0, len(exp.Issues))}
+	for _, is := range exp.Issues {
+		dto := issueDTO{
+			IssueNodeID: is.IssueNodeID,
+			RepoID:      is.RepoID,
+			RepoNodeID:  is.RepoNodeID,
+			Number:      is.Number,
+			Title:       is.Title,
+			Body:        is.Body,
+			State:       is.State,
+			LabelsJSON:  is.LabelsJSON,
+			AuthorLogin: is.AuthorLogin,
+			HTMLURL:     is.HTMLURL,
+			UpdatedAt:   is.UpdatedAt,
+			Rev:         is.Rev,
+			Deleted:     is.DeletedAt != "",
+			Comments:    make([]commentDTO, 0, len(is.Comments)),
+		}
+		for _, c := range is.Comments {
+			dto.Comments = append(dto.Comments, commentDTO{
+				CommentNodeID: c.CommentNodeID,
+				CommentID:     c.CommentID,
+				AuthorLogin:   c.AuthorLogin,
+				Body:          c.Body,
+				HTMLURL:       c.HTMLURL,
+				CreatedAt:     c.CreatedAt,
+				UpdatedAt:     c.UpdatedAt,
+				Deleted:       c.DeletedAt != "",
+				Rev:           c.Rev,
+			})
+		}
+		out.Issues = append(out.Issues, dto)
+	}
+	writeJSON(w, out)
+}
+
+// exportDTO is the body of GET /v1/repos/{id}/issues. revision rises by one
+// each time stored content in the repository changes; each issue's rev is
+// the revision at which it or one of its comments last changed.
+type exportDTO struct {
+	RepoID   int64      `json:"repo_id"`
+	Revision int64      `json:"revision"`
+	Issues   []issueDTO `json:"issues"`
 }
 
 type issueDTO struct {
@@ -138,61 +184,22 @@ type issueDTO struct {
 	AuthorLogin string `json:"author_login"`
 	HTMLURL     string `json:"html_url"`
 	UpdatedAt   string `json:"updated_at"`
+	Rev         int64  `json:"rev"`
+	// Deleted marks a tombstone: the issue was deleted or transferred away.
+	Deleted  bool         `json:"deleted"`
+	Comments []commentDTO `json:"comments"`
 }
 
-func listAllIssues(repo *store.RepoDB) ([]issueDTO, error) {
-	res, err := repo.DB.Query(
-		`SELECT issue_node_id, repo_id, repo_node_id, number, title, body, state,
-		        labels_json, author_login, html_url, updated_at
-		 FROM issues ORDER BY number`,
-	)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]issueDTO, 0, len(res.Rows))
-	for _, row := range res.Rows {
-		out = append(out, issueDTO{
-			IssueNodeID: asString(row[0]),
-			RepoID:      asInt64(row[1]),
-			RepoNodeID:  asString(row[2]),
-			Number:      asInt64(row[3]),
-			Title:       asString(row[4]),
-			Body:        asString(row[5]),
-			State:       asString(row[6]),
-			LabelsJSON:  asString(row[7]),
-			AuthorLogin: asString(row[8]),
-			HTMLURL:     asString(row[9]),
-			UpdatedAt:   asString(row[10]),
-		})
-	}
-	return out, nil
-}
-
-func asString(v any) string {
-	if v == nil {
-		return ""
-	}
-	switch t := v.(type) {
-	case string:
-		return t
-	case []byte:
-		return string(t)
-	default:
-		return fmt.Sprint(t)
-	}
-}
-
-func asInt64(v any) int64 {
-	switch t := v.(type) {
-	case int64:
-		return t
-	case float64:
-		return int64(t)
-	case int:
-		return int64(t)
-	default:
-		return 0
-	}
+type commentDTO struct {
+	CommentNodeID string `json:"comment_node_id"`
+	CommentID     int64  `json:"comment_id"`
+	AuthorLogin   string `json:"author_login"`
+	Body          string `json:"body"`
+	HTMLURL       string `json:"html_url"`
+	CreatedAt     string `json:"created_at"`
+	UpdatedAt     string `json:"updated_at"`
+	Deleted       bool   `json:"deleted"`
+	Rev           int64  `json:"rev"`
 }
 
 func writeJSON(w http.ResponseWriter, v any) {
