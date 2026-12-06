@@ -29,7 +29,7 @@ func main() {
 	flag.Parse()
 
 	if *showVersion {
-		fmt.Println("issuepipe 0.4.0")
+		fmt.Println("issuepipe 0.5.0")
 		return
 	}
 	if *showHelp {
@@ -38,6 +38,15 @@ func main() {
 	}
 	if *showAgent {
 		fmt.Print(agentGuide)
+		return
+	}
+	if flag.Arg(0) == "connect" {
+		if flag.NArg() != 2 {
+			log.Fatal("usage: issuepipe connect owner/name")
+		}
+		if err := runConnect(flag.Arg(1)); err != nil {
+			log.Fatalf("connect: %v", err)
+		}
 		return
 	}
 	if flag.Arg(0) == "local" {
@@ -95,6 +104,9 @@ USAGE:
     issuepipe                 Start the HTTP server (Fly mode)
     issuepipe local           Follow the cloud relay into a local store and
                               serve /v1 on loopback (laptop mode)
+    issuepipe connect owner/name
+                              Ask the running daemon to link a repository:
+                              webhook, readable set, backfill (POST /v1/connect)
     issuepipe --version
     issuepipe --help
     issuepipe --help-agent
@@ -107,6 +119,12 @@ LOCAL MODE ENVIRONMENT (issuepipe local):
     ISSUEPIPE_TOKEN_FILE      Local bearer token, 0600 (default
                               ~/.config/issuepipe/local-token; created if missing)
     ISSUEPIPE_REPOS           Comma-separated repository ids /v1 may serve
+    ISSUEPIPE_INGEST_URL      Cloud ingest URL; enables POST /v1/connect
+    ISSUEPIPE_REPOS_FILE      Connected repositories (default
+                              ~/.config/issuepipe/repos.json)
+    ISSUEPIPE_SECRET_NAME     Secret Manager webhook secret (default
+                              issuepipe-webhook-secret)
+    ISSUEPIPE_GH_TOKEN_CMD    Prints a GitHub token (default "gh auth token")
 
 FLY MODE ENVIRONMENT:
     LISTEN_ADDR               Bind address (default :8080)

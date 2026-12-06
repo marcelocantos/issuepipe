@@ -14,9 +14,12 @@ type Issue struct {
 	State       string
 	LabelsJSON  string
 	AuthorLogin string
-	HTMLURL     string
-	UpdatedAt   string
-	RawJSON     string
+	// AuthorAssociation is GitHub's relation of the author to the
+	// repository (OWNER, COLLABORATOR, NONE, ...).
+	AuthorAssociation string
+	HTMLURL           string
+	UpdatedAt         string
+	RawJSON           string
 	// Rev and DeletedAt are maintained by the store; callers leave them
 	// zero when writing.
 	Rev       int64
@@ -28,15 +31,16 @@ type Issue struct {
 type Comment struct {
 	CommentNodeID string
 	// CommentID is GitHub's numeric id, used in #issuecomment-<id> anchors.
-	CommentID   int64
-	IssueNodeID string
-	RepoID      int64
-	AuthorLogin string
-	Body        string
-	HTMLURL     string
-	CreatedAt   string
-	UpdatedAt   string
-	RawJSON     string
+	CommentID         int64
+	IssueNodeID       string
+	RepoID            int64
+	AuthorLogin       string
+	AuthorAssociation string
+	Body              string
+	HTMLURL           string
+	CreatedAt         string
+	UpdatedAt         string
+	RawJSON           string
 	// Rev and DeletedAt are maintained by the store.
 	Rev       int64
 	DeletedAt string

@@ -6,7 +6,7 @@ sqlpipe Master SQLite files, plus a Bearer GitHub-token JSON export under
 
 Public surface: [README.md](README.md), [STABILITY.md](STABILITY.md),
 [agents-guide.md](agents-guide.md). `--help` / `--help-agent` on the binary
-match those endpoints; `--version` is `issuepipe 0.4.0`.
+match those endpoints; `--version` is `issuepipe 0.5.0`.
 
 ## Release
 

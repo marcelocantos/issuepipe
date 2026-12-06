@@ -120,11 +120,13 @@ func (c *GitHubAppClient) ListComments(ctx context.Context, repoID int64) ([]Lis
 					CommentNodeID: g.NodeID,
 					CommentID:     g.ID,
 					AuthorLogin:   g.User.Login,
-					Body:          g.Body,
-					HTMLURL:       g.HTMLURL,
-					CreatedAt:     g.CreatedAt,
-					UpdatedAt:     g.UpdatedAt,
-					RawJSON:       string(raw),
+
+					AuthorAssociation: g.AuthorAssociation,
+					Body:              g.Body,
+					HTMLURL:           g.HTMLURL,
+					CreatedAt:         g.CreatedAt,
+					UpdatedAt:         g.UpdatedAt,
+					RawJSON:           string(raw),
 				},
 			})
 		}
@@ -159,4 +161,5 @@ type ghComment struct {
 	User      struct {
 		Login string `json:"login"`
 	} `json:"user"`
+	AuthorAssociation string `json:"author_association"`
 }

@@ -1,12 +1,12 @@
 # Stability
 
 issuepipe is pre-1.0. This catalogue is the public interaction surface of
-the binary that HEAD builds (`issuepipe 0.4.0` from `--version`; tag
-`v0.4.0`). After 1.0, breaking changes to this surface require a major version
+the binary that HEAD builds (`issuepipe 0.5.0` from `--version`; tag
+`v0.5.0`). After 1.0, breaking changes to this surface require a major version
 bump (fork, per project policy). Until then, treat **Fluid** items as
 allowed to change without notice.
 
-Snapshot as of **0.4.0**.
+Snapshot as of **0.5.0**.
 
 ## Not served
 
@@ -24,7 +24,7 @@ issuepipe API today:
 | Flag | Behaviour | Stability |
 |------|-----------|-----------|
 | *(no flags)* | Start the HTTP server | **Stable** |
-| `--version` / `-version` | Print `issuepipe 0.4.0` and exit | **Fluid** (string literal; untagged) |
+| `--version` / `-version` | Print `issuepipe 0.5.0` and exit | **Fluid** (string literal; untagged) |
 | `--help` / `-help` | Print usage and exit | **Stable** |
 | `--help-agent` / `-help-agent` | Print the embedded agent guide and exit | **Fluid** (prose) |
 
@@ -61,6 +61,9 @@ paths 404.
 | `issuepipe local` | Follow Firestore from the `events.db` cursor; serve `/v1` on loopback with a local bearer token and `ISSUEPIPE_REPOS` |
 | `?wait_after=<revision>` on `/v1/repos/{id}/issues` | Long-poll: answer when revision > value, else after 60 s; 400 for a negative or non-integer value |
 | `events.db` | `events` table, UNIQUE `delivery_id`, ordered by `received_ns` |
+| `POST /v1/connect` (0.5.0) | `{"repo":"owner/name"}` → `{repo_id, repo, revision, hook, duplicates_removed}`; 400 bad name, 404 not found or not visible, 403 no admin, 502 other GitHub or backfill failure |
+| `issuepipe connect owner/name` (0.5.0) | Calls the running daemon's `/v1/connect` |
+| `author_association` (0.5.0) | On every exported issue and comment; GitHub's value, empty for rows stored before 0.5.0 until they next change |
 
 ## `/v1` authentication
 

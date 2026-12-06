@@ -97,7 +97,7 @@ func (r *RepoDB) ApplyComment(parent Issue, c Comment) (bool, error) {
 			if cur.DeletedAt != "" || c.UpdatedAt < cur.UpdatedAt {
 				return false, nil
 			}
-			if cur.Body == c.Body {
+			if cur.Body == c.Body && cur.AuthorAssociation == c.AuthorAssociation {
 				if c.UpdatedAt == cur.UpdatedAt {
 					return false, nil
 				}
@@ -113,16 +113,17 @@ func (r *RepoDB) ApplyComment(parent Issue, c Comment) (bool, error) {
 		}
 		if err := r.DB.Exec(`
 INSERT INTO comments (comment_node_id, comment_id, issue_node_id, repo_id, author_login,
-                      body, html_url, created_at, updated_at, rev, raw_json)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                      author_association, body, html_url, created_at, updated_at, rev, raw_json)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(comment_node_id) DO UPDATE SET
+  author_association = excluded.author_association,
   body = excluded.body,
   html_url = excluded.html_url,
   updated_at = excluded.updated_at,
   rev = excluded.rev,
   raw_json = excluded.raw_json`,
 			c.CommentNodeID, c.CommentID, c.IssueNodeID, c.RepoID, c.AuthorLogin,
-			c.Body, c.HTMLURL, c.CreatedAt, c.UpdatedAt, rev, c.RawJSON); err != nil {
+			c.AuthorAssociation, c.Body, c.HTMLURL, c.CreatedAt, c.UpdatedAt, rev, c.RawJSON); err != nil {
 			return false, fmt.Errorf("upsert comment: %w", err)
 		}
 		if err := r.setIssueRevLocked(c.IssueNodeID, rev); err != nil {
@@ -379,6 +380,7 @@ func (r *RepoDB) applyIssueLocked(in Issue) (bool, error) {
 		same := cur.RepoNodeID == in.RepoNodeID && cur.Number == in.Number &&
 			cur.Title == in.Title && cur.Body == in.Body && cur.State == in.State &&
 			cur.LabelsJSON == in.LabelsJSON && cur.AuthorLogin == in.AuthorLogin &&
+			cur.AuthorAssociation == in.AuthorAssociation &&
 			cur.HTMLURL == in.HTMLURL
 		if same {
 			if in.UpdatedAt == cur.UpdatedAt {
@@ -398,8 +400,8 @@ func (r *RepoDB) applyIssueLocked(in Issue) (bool, error) {
 	if err := r.DB.Exec(`
 INSERT INTO issues (
   issue_node_id, repo_id, repo_node_id, number, title, body, state,
-  labels_json, author_login, html_url, updated_at, raw_json, rev
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  labels_json, author_login, author_association, html_url, updated_at, raw_json, rev
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(issue_node_id) DO UPDATE SET
   repo_id = excluded.repo_id,
   repo_node_id = excluded.repo_node_id,
@@ -409,12 +411,13 @@ ON CONFLICT(issue_node_id) DO UPDATE SET
   state = excluded.state,
   labels_json = excluded.labels_json,
   author_login = excluded.author_login,
+  author_association = excluded.author_association,
   html_url = excluded.html_url,
   updated_at = excluded.updated_at,
   raw_json = excluded.raw_json,
   rev = excluded.rev`,
 		in.IssueNodeID, in.RepoID, in.RepoNodeID, in.Number, in.Title, in.Body, in.State,
-		in.LabelsJSON, in.AuthorLogin, in.HTMLURL, in.UpdatedAt, in.RawJSON, rev); err != nil {
+		in.LabelsJSON, in.AuthorLogin, in.AuthorAssociation, in.HTMLURL, in.UpdatedAt, in.RawJSON, rev); err != nil {
 		return false, fmt.Errorf("upsert issue: %w", err)
 	}
 	return true, nil
@@ -446,7 +449,7 @@ func (r *RepoDB) setIssueRevLocked(issueNodeID string, rev int64) error {
 }
 
 const issueColumns = `issue_node_id, repo_id, repo_node_id, number, title, body, state,
-  labels_json, author_login, html_url, updated_at, raw_json, rev, deleted_at`
+  labels_json, author_login, html_url, updated_at, raw_json, rev, deleted_at, author_association`
 
 func issueFromRow(row []sqlpipe.Value) Issue {
 	return Issue{
@@ -464,6 +467,8 @@ func issueFromRow(row []sqlpipe.Value) Issue {
 		RawJSON:     asString(row[11]),
 		Rev:         asInt64(row[12]),
 		DeletedAt:   asString(row[13]),
+
+		AuthorAssociation: asString(row[14]),
 	}
 }
 
@@ -479,7 +484,7 @@ func (r *RepoDB) getIssueLocked(issueNodeID string) (Issue, bool, error) {
 }
 
 const commentColumns = `comment_node_id, comment_id, issue_node_id, repo_id, author_login,
-  body, html_url, created_at, updated_at, raw_json, rev, deleted_at`
+  body, html_url, created_at, updated_at, raw_json, rev, deleted_at, author_association`
 
 func commentFromRow(row []sqlpipe.Value) Comment {
 	return Comment{
@@ -495,6 +500,8 @@ func commentFromRow(row []sqlpipe.Value) Comment {
 		RawJSON:       asString(row[9]),
 		Rev:           asInt64(row[10]),
 		DeletedAt:     asString(row[11]),
+
+		AuthorAssociation: asString(row[12]),
 	}
 }
 
