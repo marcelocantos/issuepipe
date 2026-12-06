@@ -29,7 +29,7 @@ func main() {
 	flag.Parse()
 
 	if *showVersion {
-		fmt.Println("issuepipe 0.3.0")
+		fmt.Println("issuepipe 0.4.0")
 		return
 	}
 	if *showHelp {
@@ -38,6 +38,12 @@ func main() {
 	}
 	if *showAgent {
 		fmt.Print(agentGuide)
+		return
+	}
+	if flag.Arg(0) == "local" {
+		if err := runLocal(); err != nil {
+			log.Fatalf("local: %v", err)
+		}
 		return
 	}
 
@@ -86,12 +92,23 @@ func main() {
 const helpText = `issuepipe — Fly-hosted sqlpipe Master for GitHub issue webhooks
 
 USAGE:
-    issuepipe                 Start the HTTP server
+    issuepipe                 Start the HTTP server (Fly mode)
+    issuepipe local           Follow the cloud relay into a local store and
+                              serve /v1 on loopback (laptop mode)
     issuepipe --version
     issuepipe --help
     issuepipe --help-agent
 
-ENVIRONMENT:
+LOCAL MODE ENVIRONMENT (issuepipe local):
+    ISSUEPIPE_GCP_PROJECT     Required. GCP project with the Firestore relay
+    ISSUEPIPE_FIRESTORE_DB    Firestore database (default issuepipe)
+    ISSUEPIPE_HOME            Data directory (default ~/.local/share/issuepipe)
+    ISSUEPIPE_LISTEN          Loopback bind (default 127.0.0.1:18761)
+    ISSUEPIPE_TOKEN_FILE      Local bearer token, 0600 (default
+                              ~/.config/issuepipe/local-token; created if missing)
+    ISSUEPIPE_REPOS           Comma-separated repository ids /v1 may serve
+
+FLY MODE ENVIRONMENT:
     LISTEN_ADDR               Bind address (default :8080)
     DATA_DIR                  Per-repo SQLite Master directory (default /data)
     GITHUB_WEBHOOK_SECRET     Required. HMAC secret for X-Hub-Signature-256

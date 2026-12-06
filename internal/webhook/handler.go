@@ -4,6 +4,7 @@
 package webhook
 
 import (
+	"errors"
 	"io"
 	"log"
 	"net/http"
@@ -50,47 +51,24 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	event := r.Header.Get("X-GitHub-Event")
-	var changed, handled bool
-	switch event {
-	case "ping":
+	if event == "ping" {
 		// Delivery check only.
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(`{"ok":true,"event":"ping"}`))
 		return
-	case "issues", "":
-		// A missing event header has always been read as an issues event.
-		d, err := ParseIssuesDelivery(body)
-		if err != nil {
-			log.Printf("webhook: parse issues: %v", err)
-			http.Error(w, "bad payload", http.StatusBadRequest)
-			return
-		}
-		if d != nil {
-			handled = true
-			changed, err = h.applyIssues(d)
-			if err != nil {
-				log.Printf("webhook: store issue %s: %v", d.Issue.IssueNodeID, err)
-				http.Error(w, "store error", http.StatusInternalServerError)
-				return
-			}
-		}
-	case "issue_comment":
-		d, err := ParseCommentDelivery(body)
-		if err != nil {
-			log.Printf("webhook: parse issue_comment: %v", err)
-			http.Error(w, "bad payload", http.StatusBadRequest)
-			return
-		}
-		if d != nil {
-			handled = true
-			changed, err = h.applyComment(d)
-			if err != nil {
-				log.Printf("webhook: store comment %s: %v", d.Comment.CommentNodeID, err)
-				http.Error(w, "store error", http.StatusInternalServerError)
-				return
-			}
-		}
 	}
+	res, err := Apply(h.Catalog, event, body, h.now())
+	if errors.Is(err, ErrBadPayload) {
+		log.Printf("webhook: %v", err)
+		http.Error(w, "bad payload", http.StatusBadRequest)
+		return
+	}
+	if err != nil {
+		log.Printf("webhook: %v", err)
+		http.Error(w, "store error", http.StatusInternalServerError)
+		return
+	}
+	handled, changed := res.Handled, res.Changed
 	if !handled {
 		// Accept but ignore other events, pull request comments and payloads
 		// without stable ids, so GitHub does not retry them.
@@ -106,34 +84,6 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	} else {
 		_, _ = w.Write([]byte(`{"ok":true,"changed":false}`))
 	}
-}
-
-// applyIssues stores an issues delivery. A deleted issue, or one
-// transferred to another repository, becomes a tombstone in this one; the
-// destination repository's own "opened" delivery creates its new row.
-func (h *Handler) applyIssues(d *IssuesDelivery) (bool, error) {
-	repo, err := h.Catalog.Get(d.Issue.RepoID)
-	if err != nil {
-		return false, err
-	}
-	switch d.Action {
-	case "deleted", "transferred":
-		return repo.TombstoneIssue(d.Issue, h.now())
-	default:
-		return repo.ApplyIssue(d.Issue)
-	}
-}
-
-// applyComment stores an issue_comment delivery.
-func (h *Handler) applyComment(d *CommentDelivery) (bool, error) {
-	repo, err := h.Catalog.Get(d.Issue.RepoID)
-	if err != nil {
-		return false, err
-	}
-	if d.Action == "deleted" {
-		return repo.TombstoneComment(d.Issue, d.Comment, h.now())
-	}
-	return repo.ApplyComment(d.Issue, d.Comment)
 }
 
 func (h *Handler) now() string {

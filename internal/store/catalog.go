@@ -27,6 +27,8 @@ type Catalog struct {
 	// still running at shutdown (boot backfill, a late handler) cannot
 	// reopen files behind the closed catalog.
 	closed bool
+	// waiters holds, per repository, a channel closed at its next change.
+	waiters map[int64]chan struct{}
 }
 
 // RepoDB is one repository's SQLite file plus its sqlpipe Master.
@@ -36,11 +38,13 @@ type RepoDB struct {
 	// repository crashed the process in Master.Flush (sync analysis D1).
 	// Code outside this package must not touch DB or Master while the
 	// server is running; tests may.
-	mu     sync.Mutex
-	RepoID int64
-	Path   string
-	DB     *sqlpipe.Database
-	Master *sqlpipe.Master
+	mu sync.Mutex
+	// onChange is called after a write that changed exported content.
+	onChange func()
+	RepoID   int64
+	Path     string
+	DB       *sqlpipe.Database
+	Master   *sqlpipe.Master
 }
 
 // OpenCatalog creates or opens a catalog rooted at dir.
@@ -49,8 +53,9 @@ func OpenCatalog(dir string) (*Catalog, error) {
 		return nil, fmt.Errorf("create data dir: %w", err)
 	}
 	return &Catalog{
-		root:  dir,
-		repos: make(map[int64]*RepoDB),
+		root:    dir,
+		repos:   make(map[int64]*RepoDB),
+		waiters: make(map[int64]chan struct{}),
 	}, nil
 }
 
@@ -95,7 +100,8 @@ func (c *Catalog) Get(repoID int64) (*RepoDB, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("new master for repo %d: %w", repoID, err)
 	}
-	r := &RepoDB{RepoID: repoID, Path: path, DB: db, Master: master}
+	r := &RepoDB{RepoID: repoID, Path: path, DB: db, Master: master,
+		onChange: func() { c.notify(repoID) }}
 	c.repos[repoID] = r
 	return r, nil
 }
@@ -157,6 +163,29 @@ func ensureSchema(db *sqlpipe.Database) error {
 		return fmt.Errorf("repo_meta table: %w", err)
 	}
 	return nil
+}
+
+// Changed returns a channel that is closed the next time exported content
+// in the repository changes. Take it before reading the revision, so a
+// change between the read and the wait is not missed.
+func (c *Catalog) Changed(repoID int64) <-chan struct{} {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	ch, ok := c.waiters[repoID]
+	if !ok {
+		ch = make(chan struct{})
+		c.waiters[repoID] = ch
+	}
+	return ch
+}
+
+func (c *Catalog) notify(repoID int64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if ch, ok := c.waiters[repoID]; ok {
+		close(ch)
+		delete(c.waiters, repoID)
+	}
 }
 
 // ListOpen returns a snapshot of currently open repo IDs.
