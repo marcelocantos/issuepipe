@@ -7,6 +7,9 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -106,5 +109,32 @@ func TestLocalTokenFile(t *testing.T) {
 	}
 	if _, err := loadOrCreateToken(path); err == nil || !strings.Contains(err.Error(), "readable by others") {
 		t.Fatalf("world-readable token accepted: %v", err)
+	}
+}
+
+// `issuepipe connect` needs only the daemon's address and token file, not
+// the daemon's GCP settings.
+func TestConnectCommandNeedsOnlyAddressAndToken(t *testing.T) {
+	dir := t.TempDir()
+	tokenFile := filepath.Join(dir, "token")
+	if err := os.WriteFile(tokenFile, []byte("tok\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var gotAuth, gotBody string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		b, _ := io.ReadAll(r.Body)
+		gotBody = string(b)
+		_, _ = w.Write([]byte(`{"repo_id":1}` + "\n"))
+	}))
+	defer srv.Close()
+	t.Setenv("ISSUEPIPE_GCP_PROJECT", "")
+	t.Setenv("ISSUEPIPE_TOKEN_FILE", tokenFile)
+	t.Setenv("ISSUEPIPE_LISTEN", strings.TrimPrefix(srv.URL, "http://"))
+	if err := runConnect("acme/widget"); err != nil {
+		t.Fatal(err)
+	}
+	if gotAuth != "Bearer tok" || gotBody != `{"repo":"acme/widget"}` {
+		t.Fatalf("auth %q body %q", gotAuth, gotBody)
 	}
 }

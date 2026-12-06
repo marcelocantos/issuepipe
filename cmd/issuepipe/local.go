@@ -327,9 +327,15 @@ func (c *connector) Connect(ctx context.Context, repo string) (any, error) {
 // runConnect is `issuepipe connect owner/name`: ask the running daemon to
 // connect a repository.
 func runConnect(repo string) error {
-	cfg, err := localConfigFromEnv()
+	// Only the daemon's address and token are needed here; the daemon
+	// itself holds the GCP and GitHub configuration.
+	home, err := os.UserHomeDir()
 	if err != nil {
 		return err
+	}
+	cfg := localConfig{
+		Listen:    envOr("ISSUEPIPE_LISTEN", defaultLocalListen),
+		TokenFile: envOr("ISSUEPIPE_TOKEN_FILE", filepath.Join(home, ".config", "issuepipe", "local-token")),
 	}
 	b, err := os.ReadFile(cfg.TokenFile)
 	if err != nil {
