@@ -57,7 +57,9 @@ It answers with the normal export as soon as the repository's revision
 exceeds `<revision>`, or after 60 seconds either way.
 
 The Fly deployment described below (`issuepipe` with no arguments) is the
-previous design and is being retired.
+previous design. It was retired on 2026-12-06: the webhooks moved to the
+ingest, and the Fly machine is stopped with auto-start off (its volume is
+kept). A `fly deploy` would bring it back.
 
 ## What it serves
 
