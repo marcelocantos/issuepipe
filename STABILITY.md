@@ -1,12 +1,12 @@
 # Stability
 
 issuepipe is pre-1.0. This catalogue is the public interaction surface of
-the binary that HEAD builds (`issuepipe 0.2.0` from `--version`; no git
-tags). After 1.0, breaking changes to this surface require a major version
+the binary that HEAD builds (`issuepipe 0.3.0` from `--version`; tag
+`v0.3.0`). After 1.0, breaking changes to this surface require a major version
 bump (fork, per project policy). Until then, treat **Fluid** items as
 allowed to change without notice.
 
-Snapshot as of **0.2.0**.
+Snapshot as of **0.3.0**.
 
 ## Not served
 
@@ -24,7 +24,7 @@ issuepipe API today:
 | Flag | Behaviour | Stability |
 |------|-----------|-----------|
 | *(no flags)* | Start the HTTP server | **Stable** |
-| `--version` / `-version` | Print `issuepipe 0.2.0` and exit | **Fluid** (string literal; untagged) |
+| `--version` / `-version` | Print `issuepipe 0.3.0` and exit | **Fluid** (string literal; untagged) |
 | `--help` / `-help` | Print usage and exit | **Stable** |
 | `--help-agent` / `-help-agent` | Print the embedded agent guide and exit | **Fluid** (prose) |
 

@@ -6,7 +6,15 @@ sqlpipe Master SQLite files, plus a Bearer GitHub-token JSON export under
 
 Public surface: [README.md](README.md), [STABILITY.md](STABILITY.md),
 [agents-guide.md](agents-guide.md). `--help` / `--help-agent` on the binary
-match those endpoints; `--version` is `issuepipe 0.2.0`.
+match those endpoints; `--version` is `issuepipe 0.3.0`.
+
+## Release
+
+issuepipe is a hosted service on Fly (https://issuepipe.fly.dev), not a
+tool people install, so it has no Homebrew formula. A release is a tag
+plus `fly deploy` from the tagged commit.
+
+homebrew_tap: disabled
 
 ## Build and test
 

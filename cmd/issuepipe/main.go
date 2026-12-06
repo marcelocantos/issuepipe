@@ -29,7 +29,7 @@ func main() {
 	flag.Parse()
 
 	if *showVersion {
-		fmt.Println("issuepipe 0.2.0")
+		fmt.Println("issuepipe 0.3.0")
 		return
 	}
 	if *showHelp {

@@ -5,7 +5,7 @@ write per-repo SQLite files that each wrap an in-process **sqlpipe Master**.
 Clients read those tables over **HTTP JSON**, not over sqlpipe’s Replica
 protocol.
 
-`--version` prints `issuepipe 0.2.0` (no git tags).
+`--version` prints `issuepipe 0.3.0`. Third-party licences: [NOTICE](NOTICE).
 
 ```
 Repo webhooks → issuepipe (Fly) → GET /v1 JSON (Bearer GitHub token)
