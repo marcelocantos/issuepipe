@@ -1,0 +1,404 @@
+# hygiene.yaml — declared, drift-validated hygiene posture for issuepipe.
+# Schema reference: the `hygiene` skill (~/.claude/skills/hygiene/SKILL.md).
+# Validate with `/hygiene`; aggregate the fleet with `/hygiene fleet`.
+# Honest snapshot of current reality; gaps sit above each dimension's floor.
+
+schema_version: 1
+
+repo: issuepipe
+aspires: 3
+floors:            # per-dimension held-tier ratchet; below floor => DRIFT
+  correctness: 1   # package tests via Makefile; CI job is tier 2
+  security: 2      # go.sum pin + GitHub secret scanning; no repo scanners
+  quality: 2       # make fmt + vet exist; no golangci-lint / CI lint
+  deps: 2          # go.sum committed; no Dependabot updates / govulncheck
+  release: 0       # no git tags, changelog, or CI-built artifacts
+  governance: 2    # LICENSE/README/.gitignore + squash-only merge
+  build: 1         # make build + Dockerfile; no GitHub Actions
+  docs: 0          # no STABILITY.md / agents-guide.md on master
+  perf: 0          # no benchmark suite
+  vcs: 0           # no committed git hooks
+  agent: 1         # --help/--help-agent/--version; no AGENTS.md/CLAUDE.md on master
+
+tiers:
+  1: baseline    # LICENSE + README + .gitignore; tests build & run
+  2: maintained  # full matrix, examples run, lint/format, release + governance
+  3: hardened    # formal specs, security scanning, SBOM/signing, fuzzing, perf
+
+items:
+
+  # ============================== CORRECTNESS =============================
+  - id: correctness.tests
+    dim: correctness
+    desc: Package tests exist and are gated by Makefile `test` (go test ./...)
+    state: present
+    cadence: continuous
+    enforce: warning
+    tier: 1
+    evidence: {make_target: test}
+
+  - id: correctness.ci
+    dim: correctness
+    desc: Tests run on every push and pull request in GitHub Actions
+    state: present
+    cadence: continuous
+    enforce: blocking
+    tier: 2
+    evidence: {ci_job: ci.yml#test}
+
+  - id: correctness.fuzzing
+    dim: correctness
+    desc: Go fuzz harnesses over webhook HMAC/parse and issue upsert
+    state: planned
+    cadence: continuous
+    enforce: informational
+    tier: 3
+    reason: Hermetic package tests cover HMAC and parse; no go test -fuzz targets yet.
+    evidence: {absent: {make_target: fuzz}}
+
+  # =========================== SECURITY / SUPPLY ==========================
+  - id: security.env-gitignored
+    dim: security
+    desc: .env (secrets) is gitignored
+    state: present
+    cadence: once-must-hold
+    enforce: warning
+    tier: 1
+    evidence: {file: {path: .gitignore, matches: '(?m)^\.env$'}}
+
+  - id: security.dep-pinning
+    dim: security
+    desc: go.sum committed — reproducible, pinned module graph
+    state: present
+    cadence: per-release
+    enforce: warning
+    tier: 2
+    evidence: {file: {path: go.sum}}
+
+  - id: security.github-secret-scan
+    dim: security
+    desc: GitHub secret scanning and push protection are enabled on the repo
+    state: enforced
+    cadence: once-must-hold
+    enforce: blocking
+    tier: 2
+    evidence: {gh_setting: {key: security_and_analysis.secret_scanning.status, equals: enabled}}
+
+  - id: security.secret-scan-gitleaks
+    dim: security
+    desc: Secret scanning (gitleaks) in pre-commit and/or CI
+    state: planned
+    cadence: continuous
+    enforce: blocking
+    tier: 3
+    reason: Platform secret scanning is on; no repo-local gitleaks config or CI job.
+    evidence: {absent: {scanner: {tool: gitleaks}}}
+
+  - id: security.dep-vuln-scan
+    dim: security
+    desc: Vulnerability scanning of Go modules (govulncheck)
+    state: planned
+    cadence: periodic:30d
+    enforce: warning
+    tier: 3
+    reason: go.sum is pinned; govulncheck is not installed and not wired in CI.
+    evidence: {absent: {scanner: {tool: govulncheck}}}
+
+  - id: security.sast-codeql
+    dim: security
+    desc: CodeQL static analysis for Go
+    state: planned
+    cadence: continuous
+    enforce: warning
+    tier: 3
+    reason: No CodeQL workflow; go vet is the only static check.
+    evidence: {absent: {ci_job: ci.yml#codeql}}
+
+  - id: security.dockerfile-pin
+    dim: security
+    desc: Dockerfile Go toolchain archive is checksum-pinned (sha256)
+    state: planned
+    cadence: per-release
+    enforce: warning
+    tier: 3
+    reason: Build stage curls go1.25.7.linux-amd64.tar.gz and tars it with no checksum.
+    evidence: {absent: {file: {path: Dockerfile, matches: 'sha256:'}}}
+
+  # ============================== CODE QUALITY ============================
+  - id: quality.format
+    dim: quality
+    desc: Sources are gofmt-clean via Makefile `fmt`
+    state: present
+    cadence: continuous
+    enforce: warning
+    tier: 2
+    evidence: {make_target: fmt}
+
+  - id: quality.vet
+    dim: quality
+    desc: go vet ./... via Makefile `vet`
+    state: present
+    cadence: continuous
+    enforce: warning
+    tier: 2
+    evidence: {make_target: vet}
+
+  - id: quality.golangci
+    dim: quality
+    desc: golangci-lint config and CI job
+    state: planned
+    cadence: continuous
+    enforce: warning
+    tier: 3
+    reason: Format/vet are Makefile-local; no .golangci.yml or CI lint job.
+    evidence: {absent: {file: {path: .golangci.yml}}}
+
+  # =========================== DEPENDENCY HEALTH ==========================
+  - id: deps.lockfile
+    dim: deps
+    desc: go.sum is the committed module lockfile
+    state: present
+    cadence: once-must-hold
+    enforce: warning
+    tier: 2
+    evidence: {file: {path: go.sum}}
+
+  - id: deps.dependabot
+    dim: deps
+    desc: Dependabot (or equivalent) opens update PRs
+    state: planned
+    cadence: periodic:7d
+    enforce: informational
+    tier: 3
+    reason: GitHub dependency graph is on; dependabot security updates are disabled and there is no .github/dependabot.yml.
+    evidence: {absent: {file: {path: .github/dependabot.yml}}}
+
+  # ========================== RELEASE & VERSIONING =======================
+  - id: release.git-tags
+    dim: release
+    desc: Releases are git-tagged; --version matches the latest tag
+    state: planned
+    cadence: per-release
+    enforce: warning
+    tier: 2
+    reason: No git tags. Version is a string literal `issuepipe 0.2.0` in cmd/issuepipe/main.go.
+    evidence: {absent: {command: git describe --tags --abbrev=0}}
+
+  - id: release.changelog
+    dim: release
+    desc: A maintained CHANGELOG records user-visible changes per release
+    state: planned
+    cadence: per-release
+    enforce: warning
+    tier: 3
+    reason: History lives in git; no curated CHANGELOG.md. Fly deploys from Dockerfile, not GitHub Releases.
+    evidence: {absent: {file: {path: CHANGELOG.md}}}
+
+  - id: release.ci-built
+    dim: release
+    desc: Release artifacts are built by CI, never locally
+    state: planned
+    cadence: per-release
+    enforce: warning
+    tier: 3
+    reason: Image is built by Fly from Dockerfile on deploy; no GitHub Actions release workflow.
+    evidence: {absent: {ci_job: release.yml#build}}
+
+  # ============================ GOVERNANCE / META ========================
+  - id: governance.license
+    dim: governance
+    desc: Apache-2.0 LICENSE present
+    state: present
+    cadence: once-must-hold
+    enforce: blocking
+    tier: 1
+    evidence: {file: {path: LICENSE, matches: 'Apache License'}}
+
+  - id: governance.readme
+    dim: governance
+    desc: README present
+    state: present
+    cadence: once-must-hold
+    enforce: blocking
+    tier: 1
+    evidence: {file: {path: README.md}}
+
+  - id: governance.gitignore
+    dim: governance
+    desc: .gitignore covers binaries, SQLite files, IDE/OS files, .env
+    state: present
+    cadence: once-must-hold
+    enforce: warning
+    tier: 1
+    evidence: {file: {path: .gitignore}}
+
+  - id: governance.squash-only
+    dim: governance
+    desc: Repo is squash-merge only, with delete-branch-on-merge
+    state: enforced
+    cadence: once-must-hold
+    enforce: blocking
+    tier: 2
+    evidence: {gh_setting: {key: allow_merge_commit, equals: false}}
+
+  - id: governance.security-md
+    dim: governance
+    desc: SECURITY.md documents the vulnerability-disclosure process
+    state: planned
+    cadence: once-must-hold
+    enforce: informational
+    tier: 3
+    reason: Public repo without a published disclosure policy (isSecurityPolicyEnabled=false).
+    evidence: {absent: {file: {path: SECURITY.md}}}
+
+  - id: governance.branch-protection
+    dim: governance
+    desc: Default branch is protected (required checks before merge)
+    state: planned
+    cadence: once-must-hold
+    enforce: warning
+    tier: 3
+    reason: master is unprotected; no CI checks exist to require.
+    evidence: {absent: {command: gh api repos/marcelocantos/issuepipe/branches/master/protection}}
+
+  # ================================= BUILD ===============================
+  - id: build.make
+    dim: build
+    desc: CGO binary builds via Makefile `build`
+    state: present
+    cadence: once-must-hold
+    enforce: warning
+    tier: 1
+    evidence: {make_target: build}
+
+  - id: build.dockerfile
+    dim: build
+    desc: Production image is defined (Ubuntu 24.04 + CGO)
+    state: present
+    cadence: once-must-hold
+    enforce: informational
+    tier: 1
+    evidence: {file: {path: Dockerfile}}
+
+  - id: build.ci
+    dim: build
+    desc: CI compiles the binary on every push
+    state: planned
+    cadence: continuous
+    enforce: blocking
+    tier: 2
+    reason: No GitHub Actions workflow; Fly builds from Dockerfile on deploy only.
+    evidence: {absent: {ci_job: ci.yml#build}}
+
+  - id: build.dockerignore
+    dim: build
+    desc: .dockerignore keeps context small and excludes secrets
+    state: planned
+    cadence: once-must-hold
+    enforce: warning
+    tier: 3
+    reason: No .dockerignore; Docker build COPY . . sends the whole tree.
+    evidence: {absent: {file: {path: .dockerignore}}}
+
+  # ============================ DOCUMENTATION ============================
+  - id: docs.stability
+    dim: docs
+    desc: STABILITY.md catalogues the public CLI/HTTP surface
+    state: planned
+    cadence: once-must-hold
+    enforce: informational
+    tier: 3
+    reason: STABILITY.md is not in the tree.
+    evidence: {absent: {file: {path: STABILITY.md}}}
+
+  - id: docs.agents-guide
+    dim: docs
+    desc: agents-guide.md documents the HTTP surface for agents
+    state: planned
+    cadence: once-must-hold
+    enforce: informational
+    tier: 3
+    reason: agents-guide.md is not in the tree.
+    evidence: {absent: {file: {path: agents-guide.md}}}
+
+  - id: docs.md-links
+    dim: docs
+    desc: Internal markdown links resolve
+    state: planned
+    cadence: continuous
+    enforce: informational
+    tier: 3
+    reason: No link-checker make target or CI step.
+    evidence: {absent: {make_target: check-md-links}}
+
+  # ============================== PERFORMANCE ===========================
+  - id: perf.benchmarks
+    dim: perf
+    desc: Go benchmark suite exists
+    state: planned
+    cadence: per-release
+    enforce: informational
+    tier: 3
+    reason: No *_bench_test.go or make bench; Fly sizing is manual.
+    evidence: {absent: {make_target: bench}}
+
+  # ============================== VCS / HISTORY =========================
+  - id: vcs.pre-commit-hook
+    dim: vcs
+    desc: Committed git hooks (scripts/hooks) gate locally before commit
+    state: planned
+    cadence: once-must-hold
+    enforce: informational
+    tier: 3
+    reason: No scripts/hooks; core.hooksPath is the default .git/hooks.
+    evidence: {absent: {file: {path: scripts/hooks/pre-commit}}}
+
+  - id: vcs.lfs-binaries
+    dim: vcs
+    desc: Large/binary assets tracked via Git LFS
+    state: skipped
+    cadence: once-must-hold
+    enforce: informational
+    tier: 3
+    reason: Go source service; no committed binaries, fixtures, or media.
+    evidence: {absent: {file: {path: .gitattributes}}}
+
+  # =================== AGENT-READINESS / ONBOARDING ====================
+  - id: agent.cli-help
+    dim: agent
+    desc: Binary exposes --version, --help, and --help-agent
+    state: present
+    cadence: once-must-hold
+    enforce: informational
+    tier: 1
+    evidence: {file: {path: cmd/issuepipe/main.go, matches: 'help-agent'}}
+
+  - id: agent.claude-md
+    dim: agent
+    desc: CLAUDE.md present (points at AGENTS.md)
+    state: planned
+    cadence: once-must-hold
+    enforce: warning
+    tier: 3
+    reason: CLAUDE.md is not in the tree.
+    evidence: {absent: {file: {path: CLAUDE.md}}}
+
+  - id: agent.agents-md
+    dim: agent
+    desc: AGENTS.md present with build/test and layout
+    state: planned
+    cadence: once-must-hold
+    enforce: warning
+    tier: 3
+    reason: AGENTS.md is not in the tree.
+    evidence: {absent: {file: {path: AGENTS.md}}}
+
+  - id: agent.bullseye
+    dim: agent
+    desc: bullseye.yaml present (convergence targets discoverable)
+    state: planned
+    cadence: once-must-hold
+    enforce: informational
+    tier: 3
+    reason: No bullseye.yaml; followable work is not declared in-repo.
+    evidence: {absent: {file: {path: bullseye.yaml}}}

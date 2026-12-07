@@ -6,10 +6,12 @@ package backfill
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"time"
 
@@ -49,12 +51,16 @@ func (r *Runner) RunForDiscovered(ctx context.Context) error {
 			seen[id] = struct{}{}
 		}
 	}
+	// Numeric order makes "a later repo" deterministic. One list error
+	// must not skip the repos after it; the error is still returned.
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	var errs []error
 	for _, id := range ids {
 		if err := r.RunRepo(ctx, id); err != nil {
-			return err
+			errs = append(errs, err)
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 // RunRepo backfills one repository id.
@@ -152,12 +158,18 @@ func (c *GitHubAppClient) ListIssues(ctx context.Context, repoID int64) ([]store
 			if g.PullRequest != nil {
 				continue
 			}
-			labels, _ := json.Marshal(g.labelNames())
-			raw, _ := json.Marshal(g)
+			labels, err := marshalJSON(g.labelNames())
+			if err != nil {
+				return nil, fmt.Errorf("marshal labels for %s: %w", g.NodeID, err)
+			}
+			raw, err := marshalJSON(g)
+			if err != nil {
+				return nil, fmt.Errorf("marshal issue %s: %w", g.NodeID, err)
+			}
 			out = append(out, store.Issue{
 				IssueNodeID: g.NodeID,
 				RepoID:      repoID,
-				RepoNodeID:  g.RepositoryNodeID, // often empty on list; ok
+				RepoNodeID:  g.Repository.NodeID,
 				Number:      g.Number,
 				Title:       g.Title,
 				Body:        g.Body,
@@ -191,9 +203,16 @@ type ghIssue struct {
 	Labels []struct {
 		Name string `json:"name"`
 	} `json:"labels"`
-	PullRequest      *json.RawMessage `json:"pull_request"`
-	RepositoryNodeID string           `json:"-"`
+	Repository struct {
+		ID     int64  `json:"id"`
+		NodeID string `json:"node_id"`
+	} `json:"repository"`
+	PullRequest *json.RawMessage `json:"pull_request"`
 }
+
+// marshalJSON is json.Marshal. Tests replace it to prove a marshal
+// failure is returned rather than stored as an empty string.
+var marshalJSON = json.Marshal
 
 func (g ghIssue) labelNames() []string {
 	out := make([]string, 0, len(g.Labels))

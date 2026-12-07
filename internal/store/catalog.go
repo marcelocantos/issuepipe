@@ -29,6 +29,11 @@ type RepoDB struct {
 	Path   string
 	DB     *sqlpipe.Database
 	Master *sqlpipe.Master
+
+	// mu serialises writers. A sqlpipe Master is not safe for concurrent
+	// use: two goroutines in Flush crash the process. Webhook handlers
+	// and the background backfill write the same repo.
+	mu sync.Mutex
 }
 
 // OpenCatalog creates or opens a catalog rooted at dir.
@@ -112,14 +117,22 @@ func (c *Catalog) DiscoverRepoIDs() ([]int64, error) {
 			continue
 		}
 		var id int64
-		if _, err := fmt.Sscanf(e.Name(), "repo_%d.db", &id); err == nil {
-			ids = append(ids, id)
+		// Sscanf accepts a prefix, so repo_42.db-wal and repo_42.db.bak
+		// scan as 42. Only the canonical file is a catalog.
+		if _, err := fmt.Sscanf(e.Name(), "repo_%d.db", &id); err != nil {
+			continue
 		}
+		if e.Name() != fmt.Sprintf("repo_%d.db", id) {
+			continue
+		}
+		ids = append(ids, id)
 	}
 	return ids, nil
 }
 
 func (r *RepoDB) close() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	var first error
 	if r.Master != nil {
 		if err := r.Master.Close(); err != nil && first == nil {
@@ -140,6 +153,11 @@ func (r *RepoDB) close() error {
 // changeset queue so Replicas can converge the change.
 //
 // Upsert is idempotent: redelivery of the same event yields one row.
+//
+// A row is replaced only by a copy whose updated_at is the same or later.
+// GitHub timestamps are fixed-width UTC, so string order is time order.
+// Backfill lists while webhooks are served, and a signed delivery can be
+// replayed; neither may roll an issue back to an earlier state.
 func (r *RepoDB) UpsertIssue(issue Issue) error {
 	// Parameterized write on the shared Database, then Master.Flush so
 	// the session extension records the change (sqlpipe Go tests use
@@ -161,7 +179,13 @@ ON CONFLICT(issue_node_id) DO UPDATE SET
   html_url = excluded.html_url,
   updated_at = excluded.updated_at,
   raw_json = excluded.raw_json
+WHERE excluded.updated_at >= issues.updated_at
 `
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.DB == nil || r.Master == nil {
+		return fmt.Errorf("upsert issue: repo %d is closed", r.RepoID)
+	}
 	if err := r.DB.Exec(q,
 		issue.IssueNodeID,
 		issue.RepoID,
