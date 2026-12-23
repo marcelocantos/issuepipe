@@ -84,9 +84,11 @@ It answers with the normal export as soon as the repository's revision
 exceeds `<revision>`, or after 60 seconds either way.
 
 The Fly deployment described below (`issuepipe` with no arguments) is the
-previous design. It was retired on 2026-12-06: the webhooks moved to the
-ingest, and the Fly machine is stopped with auto-start off (its volume is
-kept). A `fly deploy` would bring it back.
+previous design for webhooks. Its webhook role was retired on 2026-12-06:
+every repository's hook points at the ingest, and none at Fly. The machine
+was started again on 2026-12-23 for Tesla Fleet Telemetry
+([docs/tesla.md](docs/tesla.md)), on a dedicated IPv4; its webhook endpoint
+still answers but no hook uses it.
 
 ## What it serves
 
