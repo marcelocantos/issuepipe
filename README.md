@@ -100,7 +100,7 @@ still answers but no hook uses it.
 | `GET /v1/repos` | same | `{repos: [<id>, …]}` — intersection of on-disk Masters and token-accessible GitHub repos |
 | `GET /v1/repos/{id}/issues` | same | `{repo_id, revision, issues: […]}` if the token may access that repo; **403** if not (no 404 leak). A repo with no deliveries yet answers an empty export and is not created. Bare `GET /v1/repos/{id}` also exports |
 
-Unauthorized `/v1` calls without a token, or with a token GitHub rejects, are **401**.
+Unauthorized `/v1` calls without a token, or with a token GitHub rejects, are **401**. A failing GitHub is **502** and a slow or busy one **503** with `Retry-After`: retry those, keep the token.
 
 ### Export
 

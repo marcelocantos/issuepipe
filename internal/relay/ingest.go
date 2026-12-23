@@ -43,9 +43,6 @@ const MaxStoredBody = 900 << 10
 // GitHub, whence it can be redelivered after a deliberate change here.
 const MaxRequestBody = 8 << 20
 
-// bodyReadTimeout bounds how long a client may take to send the body.
-const bodyReadTimeout = 20 * time.Second
-
 // rejectLog limits the log lines a stranger can trigger.
 var rejectLog ratelog.RateLog
 
@@ -139,7 +136,7 @@ func (h *Ingest) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "body too large", http.StatusRequestEntityTooLarge)
 		return
 	}
-	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(bodyReadTimeout))
+	// cmd/ingest's readlimit.Wrap bounds how long the body may take.
 	body, err := io.ReadAll(io.LimitReader(r.Body, MaxRequestBody+1))
 	if err != nil {
 		http.Error(w, "read body", http.StatusBadRequest)

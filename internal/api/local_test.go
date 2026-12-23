@@ -4,9 +4,12 @@
 package api_test
 
 import (
+	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"path/filepath"
 	"testing"
 	"time"
@@ -140,23 +143,37 @@ func TestWaitAfterTimesOutWithTheNormalExport(t *testing.T) {
 }
 
 // wait_after holds the request open past the server's read deadline; it must
-// still answer rather than be cancelled by it.
+// still answer rather than be cancelled by it, and the next long poll on the
+// same keep-alive connection must wait too (a deadline left on the
+// connection cancels its context, so later requests would return at once).
 func TestWaitAfterSurvivesTheServerReadDeadline(t *testing.T) {
 	h, _ := localHandler(t, 1500*time.Millisecond)
 	srv := httptest.NewServer(readlimit.Wrap(h, 400*time.Millisecond))
 	defer srv.Close()
-	req, _ := http.NewRequest(http.MethodGet, srv.URL+"/v1/repos/"+itoa(cvRepo)+"/issues?wait_after=5", nil)
-	req.Header.Set("Authorization", "Bearer "+localToken)
-	start := time.Now()
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatalf("long poll broken by the read deadline: %v", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("status %d", resp.StatusCode)
-	}
-	if since := time.Since(start); since < 1200*time.Millisecond {
-		t.Fatalf("answered after %v, before the wait", since)
+	client := &http.Client{Transport: &http.Transport{MaxConnsPerHost: 1}}
+	defer client.CloseIdleConnections()
+	for i := 0; i < 2; i++ {
+		var reused bool
+		ctx := httptrace.WithClientTrace(context.Background(), &httptrace.ClientTrace{
+			GotConn: func(c httptrace.GotConnInfo) { reused = c.Reused },
+		})
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/v1/repos/"+itoa(cvRepo)+"/issues?wait_after=5", nil)
+		req.Header.Set("Authorization", "Bearer "+localToken)
+		start := time.Now()
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("long poll %d broken by the read deadline: %v", i+1, err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("long poll %d: status %d", i+1, resp.StatusCode)
+		}
+		if since := time.Since(start); since < 1200*time.Millisecond {
+			t.Fatalf("long poll %d (reused conn %v) answered after %v, before the wait", i+1, reused, since)
+		}
+		if i == 1 && !reused {
+			t.Fatal("second long poll did not reuse the connection; the test proves nothing")
+		}
 	}
 }

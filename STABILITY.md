@@ -74,7 +74,9 @@ paths 404.
 | Token kind | GitHub user access token (PAT or App user-to-server if GitHub accepts it) | **Fluid** |
 | Identity | `GET {GITHUB_API}/user` | **Stable** |
 | Repo scope | `GET {GITHUB_API}/user/repos` numeric `id`s | **Stable** |
-| Cache | In-process, keyed by SHA-256 of the token, default TTL 60s; a rejected token is remembered 60s; malformed tokens never reach GitHub; at most 8 uncached lookups at once (503 `Retry-After` beyond) | **Fluid** |
+| Cache | In-process, keyed by SHA-256 of the token, default TTL 60s; a rejected token is remembered 60s; malformed tokens never reach GitHub; concurrent lookups of one token or probe share one GitHub call; each lookup bounded to 30 s overall | **Fluid** |
+| Admission | At most 8 GitHub lookups at once, 2 per token; rejected tokens budgeted at 10 a minute per client address (`Fly-Client-IP` via Fly's proxy, IPv6 by /64) and 60 overall. A token that has read a repository this Master holds is trusted: 4 further slots, no budgets, remembered by SHA-256 for 30 days in `$DATA_DIR/auth-trusted.json`. Refusals are 503 `Retry-After: 2` naming the cause | **Fluid** |
+| Status | 401 only when GitHub rejects the token or it cannot be one; GitHub failing is 502, slow or busy is 503 `Retry-After` | **Fluid** |
 | Repo access | In `/user/repos` **and** `GET /repositories/{id}/issues` succeeds with the caller's token (cached per token and repo) | **Fluid** |
 | Local ACL | none | **Stable** (there isn’t one) |
 

@@ -133,6 +133,19 @@ func (c *Catalog) Lookup(repoID int64) (*RepoDB, error) {
 	return c.Get(repoID)
 }
 
+// Has reports whether the catalog holds repoID (open, or a database on
+// disk), without opening anything.
+func (c *Catalog) Has(repoID int64) bool {
+	c.mu.Lock()
+	_, ok := c.repos[repoID]
+	c.mu.Unlock()
+	if ok {
+		return true
+	}
+	_, err := os.Stat(filepath.Join(c.root, fmt.Sprintf("repo_%d.db", repoID)))
+	return err == nil
+}
+
 // ensureSchema creates the tables a repository database needs and adds
 // columns introduced after a table first shipped. It runs before the Master
 // is created, so the Master sees the final schema.

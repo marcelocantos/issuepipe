@@ -15,6 +15,7 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 	"time"
 
@@ -87,9 +88,16 @@ func main() {
 		ListenAddr:    cfg.ListenAddr,
 		Catalog:       catalog,
 		WebhookSecret: cfg.WebhookSecret,
-		GitHub:        &auth.GitHub{BaseURL: cfg.GitHubAPI},
-		Cars:          cars,
-		CarToken:      cfg.CarPipeToken,
+		GitHub: &auth.GitHub{
+			BaseURL: cfg.GitHubAPI,
+			// A token that has read one of these repositories is the owner's
+			// (or a collaborator's): trusted past the lookup budgets, and
+			// remembered by hash across restarts.
+			Tracked:   catalog.Has,
+			TrustFile: filepath.Join(cfg.DataDir, "auth-trusted.json"),
+		},
+		Cars:     cars,
+		CarToken: cfg.CarPipeToken,
 	}
 	if cfg.BackfillOnStart && cfg.GitHubToken != "" {
 		args.Runner = &backfill.Runner{

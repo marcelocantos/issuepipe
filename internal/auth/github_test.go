@@ -51,7 +51,7 @@ func TestResolveAndIsolation(t *testing.T) {
 
 	g := &auth.GitHub{BaseURL: srv.URL, HTTP: srv.Client(), TTL: 0}
 
-	userA, idsA, err := g.Resolve(context.Background(), "ghp_alicealicealicealicealiceal")
+	userA, idsA, err := g.Resolve(context.Background(), "ghp_alicealicealicealicealiceal", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -65,7 +65,7 @@ func TestResolveAndIsolation(t *testing.T) {
 		t.Fatal("alice must not see repo 300")
 	}
 
-	userB, idsB, err := g.Resolve(context.Background(), "ghp_bobbobbobbobbobbobbobbobbobb")
+	userB, idsB, err := g.Resolve(context.Background(), "ghp_bobbobbobbobbobbobbobbobbobb", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -80,20 +80,20 @@ func TestResolveAndIsolation(t *testing.T) {
 	}
 
 	// Isolation: alice cannot access 300; bob cannot access 100.
-	ok, _, err := g.CanAccess(context.Background(), "ghp_alicealicealicealicealiceal", 300)
+	ok, _, err := g.CanAccess(context.Background(), "ghp_alicealicealicealicealiceal", "", 300)
 	if err != nil || ok {
 		t.Fatalf("alice access 300: ok=%v err=%v", ok, err)
 	}
-	ok, _, err = g.CanAccess(context.Background(), "ghp_bobbobbobbobbobbobbobbobbobb", 100)
+	ok, _, err = g.CanAccess(context.Background(), "ghp_bobbobbobbobbobbobbobbobbobb", "", 100)
 	if err != nil || ok {
 		t.Fatalf("bob access 100: ok=%v err=%v", ok, err)
 	}
-	ok, _, err = g.CanAccess(context.Background(), "ghp_alicealicealicealicealiceal", 100)
+	ok, _, err = g.CanAccess(context.Background(), "ghp_alicealicealicealicealiceal", "", 100)
 	if err != nil || !ok {
 		t.Fatalf("alice access 100: ok=%v err=%v", ok, err)
 	}
 
-	_, _, err = g.Resolve(context.Background(), "ghp_evilevilevilevilevil")
+	_, _, err = g.Resolve(context.Background(), "ghp_evilevilevilevilevil", "")
 	if err == nil {
 		t.Fatal("expected unauthorized")
 	}
@@ -128,7 +128,7 @@ func TestMalformedTokenNeverReachesGitHub(t *testing.T) {
 	var calls atomic.Int64
 	g := githubCounter(t, &calls)
 	for _, tok := range []string{"evil", "a b c d e f g h i j k l m", strings.Repeat("a", 300), "ghp_ok\nbad0000000000000000"} {
-		if _, _, err := g.Resolve(context.Background(), tok); !errors.Is(err, auth.ErrBadToken) {
+		if _, _, err := g.Resolve(context.Background(), tok, ""); !errors.Is(err, auth.ErrBadToken) {
 			t.Fatalf("%q: err=%v", tok, err)
 		}
 	}
@@ -142,7 +142,7 @@ func TestRejectedTokenIsRememberedByHash(t *testing.T) {
 	g := githubCounter(t, &calls)
 	tok := "ghp_rejectedrejectedrejected"
 	for i := 0; i < 5; i++ {
-		if _, _, err := g.Resolve(context.Background(), tok); err == nil {
+		if _, _, err := g.Resolve(context.Background(), tok, ""); err == nil {
 			t.Fatal("expected unauthorized")
 		}
 	}
@@ -175,7 +175,7 @@ func TestConcurrentUncachedLookupsAreBounded(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			_, _, err := g.Resolve(context.Background(), fmt.Sprintf("ghp_flood%020d", i))
+			_, _, err := g.Resolve(context.Background(), fmt.Sprintf("ghp_flood%020d", i), "")
 			if errors.Is(err, auth.ErrBusy) {
 				busy.Add(1)
 			}
@@ -239,16 +239,21 @@ func fakeOwnerGitHub(t *testing.T, release chan struct{}, started *atomic.Int64)
 		http.Error(w, "nope", http.StatusUnauthorized)
 	}))
 	t.Cleanup(srv.Close)
-	return &auth.GitHub{BaseURL: srv.URL, HTTP: srv.Client(), TTL: 20 * time.Millisecond}
+	return &auth.GitHub{BaseURL: srv.URL, HTTP: srv.Client(), TTL: 20 * time.Millisecond,
+		Tracked: func(id int64) bool { return id == 100 }}
 }
 
-func TestEightFakeTokenLookupsDoNotLockOutThePreviousUser(t *testing.T) {
+func TestEightFakeTokenLookupsDoNotLockOutTheOwner(t *testing.T) {
 	release := make(chan struct{})
 	var started atomic.Int64
 	g := fakeOwnerGitHub(t, release, &started)
 	owner := "ghp_ownerownerownerownerowner"
-	if _, _, err := g.Resolve(context.Background(), owner); err != nil {
+	if _, _, err := g.Resolve(context.Background(), owner, ""); err != nil {
 		t.Fatal(err)
+	}
+	// Reading a tracked repository makes the owner's token trusted.
+	if ok, err := g.CanReadIssues(context.Background(), owner, 100); err != nil || !ok {
+		t.Fatalf("owner probe: ok=%v err=%v", ok, err)
 	}
 	time.Sleep(40 * time.Millisecond) // the owner's cache entry is now expired
 
@@ -257,7 +262,7 @@ func TestEightFakeTokenLookupsDoNotLockOutThePreviousUser(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			_, _, _ = g.Resolve(context.Background(), fmt.Sprintf("ghp_fake%020d", i))
+			_, _, _ = g.Resolve(context.Background(), fmt.Sprintf("ghp_fake%020d", i), "")
 		}(i)
 	}
 	defer func() { close(release); wg.Wait() }()
@@ -265,10 +270,10 @@ func TestEightFakeTokenLookupsDoNotLockOutThePreviousUser(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	// All eight shared slots are held by strangers.
-	if _, _, err := g.Resolve(context.Background(), "ghp_fake00000000000000009999"); !errors.Is(err, auth.ErrBusy) {
+	if _, _, err := g.Resolve(context.Background(), "ghp_fake00000000000000009999", ""); !errors.Is(err, auth.ErrBusy) {
 		t.Fatalf("a ninth stranger: err=%v, want ErrBusy", err)
 	}
-	user, ids, err := g.Resolve(context.Background(), owner)
+	user, ids, err := g.Resolve(context.Background(), owner, "")
 	if err != nil || user.Login != "owner" {
 		t.Fatalf("owner locked out: %+v %v", user, err)
 	}
@@ -280,8 +285,8 @@ func TestEightFakeTokenLookupsDoNotLockOutThePreviousUser(t *testing.T) {
 	}
 }
 
-// With every slot held, shared and reserved, a remembered success is still
-// answered from its expired cache entry.
+// With every slot it may use held, a remembered success is still answered
+// from its expired cache entry.
 func TestExpiredSuccessServedWhenNoSlotIsFree(t *testing.T) {
 	var held atomic.Int64
 	hold := make(chan struct{})
@@ -305,26 +310,26 @@ func TestExpiredSuccessServedWhenNoSlotIsFree(t *testing.T) {
 	}))
 	defer srv.Close()
 	g := &auth.GitHub{BaseURL: srv.URL, HTTP: srv.Client(), TTL: 10 * time.Millisecond}
-	const n = 13 // 8 shared + 4 reserved slots, plus one more
+	const n = 9 // the 8 shared slots, plus one more
 	toks := make([]string, n)
 	for i := range toks {
 		toks[i] = fmt.Sprintf("ghp_known%020d", i)
-		if _, _, err := g.Resolve(context.Background(), toks[i]); err != nil {
+		if _, _, err := g.Resolve(context.Background(), toks[i], ""); err != nil {
 			t.Fatal(err)
 		}
 	}
 	time.Sleep(30 * time.Millisecond)
 	close(block) // from now on a lookup blocks in /user/repos
 	var wg sync.WaitGroup
-	for _, tk := range toks[:12] {
+	for _, tk := range toks[:n-1] {
 		wg.Add(1)
-		go func(tk string) { defer wg.Done(); _, _, _ = g.Resolve(context.Background(), tk) }(tk)
+		go func(tk string) { defer wg.Done(); _, _, _ = g.Resolve(context.Background(), tk, "") }(tk)
 	}
 	defer func() { close(hold); wg.Wait() }()
-	for held.Load() < 12 {
+	for held.Load() < n-1 {
 		time.Sleep(5 * time.Millisecond)
 	}
-	user, ids, err := g.Resolve(context.Background(), toks[12])
+	user, ids, err := g.Resolve(context.Background(), toks[n-1], "")
 	if err != nil || user.Login != "u" {
 		t.Fatalf("expired success not served: %+v %v", user, err)
 	}
@@ -338,13 +343,13 @@ func TestUnknownTokenFailuresAreBoundedOverTime(t *testing.T) {
 	g := githubCounter(t, &calls)
 	var busy int
 	for i := 0; i < 100; i++ {
-		_, _, err := g.Resolve(context.Background(), fmt.Sprintf("ghp_stranger%020d", i))
+		_, _, err := g.Resolve(context.Background(), fmt.Sprintf("ghp_stranger%020d", i), "")
 		if errors.Is(err, auth.ErrBusy) {
 			busy++
 		}
 	}
-	if n := calls.Load(); n > 30 {
-		t.Fatalf("%d GitHub calls from 100 distinct fake tokens, want <= 30", n)
+	if n := calls.Load(); n > 10 {
+		t.Fatalf("%d GitHub calls from 100 distinct fake tokens from one address, want <= 10", n)
 	}
 	if busy == 0 {
 		t.Fatal("no unknown token was refused after the failure budget")

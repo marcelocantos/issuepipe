@@ -14,29 +14,19 @@ import (
 	"github.com/marcelocantos/issuepipe/internal/readlimit"
 )
 
-// longPoll waits wait, then answers; it reports whether the request context
-// was cancelled while it waited.
-func longPoll(wait time.Duration, clear bool, cancelled *bool) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.Copy(io.Discard, r.Body)
-		if clear {
-			readlimit.Clear(w)
-		}
+// A long poll (no body) outlives the deadline and still answers, with its
+// context intact.
+func TestLongPollOutlivesTheDeadline(t *testing.T) {
+	var cancelled bool
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		select {
-		case <-time.After(wait):
+		case <-time.After(1500 * time.Millisecond):
 			_, _ = w.Write([]byte("late"))
 		case <-r.Context().Done():
-			*cancelled = true
+			cancelled = true
 		}
 	})
-}
-
-// Measured on this Go version: with the deadline left in place a handler
-// that outwaits it is cancelled or not depending on the runtime; Clear makes
-// the long poll independent of that.
-func TestClearedDeadlineLetsALongPollAnswer(t *testing.T) {
-	var cancelled bool
-	srv := httptest.NewServer(readlimit.Wrap(longPoll(1500*time.Millisecond, true, &cancelled), 300*time.Millisecond))
+	srv := httptest.NewServer(readlimit.Wrap(h, 300*time.Millisecond))
 	defer srv.Close()
 	resp, err := http.Get(srv.URL)
 	if err != nil {
@@ -49,18 +39,30 @@ func TestClearedDeadlineLetsALongPollAnswer(t *testing.T) {
 	}
 }
 
-func TestLeftoverDeadlineOnALongPoll(t *testing.T) {
-	var cancelled bool
-	srv := httptest.NewServer(readlimit.Wrap(longPoll(1500*time.Millisecond, false, &cancelled), 300*time.Millisecond))
+// A body that trickles in is cut by the deadline while the handler reads it.
+func TestSlowBodyIsCutWhileRead(t *testing.T) {
+	var readErr error
+	done := make(chan struct{})
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(done)
+		_, readErr = io.ReadAll(r.Body)
+	})
+	srv := httptest.NewServer(readlimit.Wrap(h, 300*time.Millisecond))
 	defer srv.Close()
-	resp, err := http.Get(srv.URL)
+	c, err := net.Dial("tcp", srv.Listener.Addr().String())
 	if err != nil {
-		t.Logf("leftover deadline broke the long poll: %v", err)
-		return
+		t.Fatal(err)
 	}
-	b, _ := io.ReadAll(resp.Body)
-	resp.Body.Close()
-	t.Logf("leftover deadline: body %q, cancelled %v", b, cancelled)
+	defer c.Close()
+	_, _ = c.Write([]byte("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 200000\r\n\r\nabc"))
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("slow body not cut")
+	}
+	if readErr == nil {
+		t.Fatal("read of a trickled body succeeded")
+	}
 }
 
 // A client that connects and sends an unfinished request is dropped by the

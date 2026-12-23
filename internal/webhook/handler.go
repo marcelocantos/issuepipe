@@ -18,9 +18,6 @@ import (
 // signatures or payloads.
 var rejectLog ratelog.RateLog
 
-// bodyReadTimeout bounds how long a client may take to send the body.
-const bodyReadTimeout = 15 * time.Second
-
 // Handler serves GitHub issues and issue_comment webhooks into a
 // store.Catalog.
 type Handler struct {
@@ -42,9 +39,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if max <= 0 {
 		max = 1 << 20
 	}
-	// A slow sender must not hold the connection (best effort: not every
-	// ResponseWriter supports deadlines).
-	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(bodyReadTimeout))
+	// The server's readlimit.Wrap bounds how long the body may take.
 	body, err := io.ReadAll(io.LimitReader(r.Body, max+1))
 	if err != nil {
 		http.Error(w, "read body", http.StatusBadRequest)

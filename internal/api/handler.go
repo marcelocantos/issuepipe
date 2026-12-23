@@ -22,7 +22,6 @@ import (
 
 	"github.com/marcelocantos/issuepipe/internal/auth"
 	"github.com/marcelocantos/issuepipe/internal/ratelog"
-	"github.com/marcelocantos/issuepipe/internal/readlimit"
 	"github.com/marcelocantos/issuepipe/internal/store"
 )
 
@@ -38,6 +37,9 @@ type Handler struct {
 	Local *LocalAuth
 	// MaxWait bounds a wait_after long-poll. Default 60s.
 	MaxWait time.Duration
+	// ProbeBudget bounds the time one request spends on GitHub access
+	// probes. Default 20 s.
+	ProbeBudget time.Duration
 }
 
 // LocalAuth is single-user authorization for the laptop daemon.
@@ -80,6 +82,38 @@ var authLog ratelog.RateLog
 
 const defaultMaxWait = 60 * time.Second
 
+const defaultProbeBudget = 20 * time.Second
+
+func (h *Handler) probeBudget() time.Duration {
+	if h.ProbeBudget > 0 {
+		return h.ProbeBudget
+	}
+	return defaultProbeBudget
+}
+
+// authFailed answers a failed GitHub lookup. Only GitHub's own rejection (or
+// a token that cannot be one) is 401: a replica that sees 401 may throw its
+// token away, so a slow or failing GitHub, or this Master protecting itself,
+// must say retry instead.
+func authFailed(w http.ResponseWriter, what string, err error) {
+	switch {
+	case errors.Is(err, auth.ErrUnauthorized), errors.Is(err, auth.ErrBadToken):
+		authLog.Printf("%s: %v", what, err)
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+	case errors.Is(err, auth.ErrBusy):
+		w.Header().Set("Retry-After", "2")
+		http.Error(w, err.Error()+"; retry shortly", http.StatusServiceUnavailable)
+	case errors.Is(err, context.DeadlineExceeded):
+		w.Header().Set("Retry-After", "2")
+		http.Error(w, "GitHub is slow to answer; retry shortly", http.StatusServiceUnavailable)
+	case errors.Is(err, context.Canceled):
+		// The client went away; nobody reads the answer.
+	default:
+		authLog.Printf("%s: %v", what, err)
+		http.Error(w, "GitHub lookup failed; retry shortly", http.StatusBadGateway)
+	}
+}
+
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	path := strings.TrimPrefix(r.URL.Path, "/v1")
 	if path == "" {
@@ -100,15 +134,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		user, allowed = auth.User{Login: "local"}, h.Local.Repos()
 	} else {
 		var err error
-		user, allowed, err = h.GitHub.Resolve(r.Context(), token)
-		if errors.Is(err, auth.ErrBusy) {
-			w.Header().Set("Retry-After", "2")
-			http.Error(w, "busy, retry shortly", http.StatusServiceUnavailable)
-			return
-		}
+		user, allowed, err = h.GitHub.Resolve(r.Context(), token, auth.ClientSource(r))
 		if err != nil {
-			authLog.Printf("auth: %v", err)
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			authFailed(w, "auth", err)
 			return
 		}
 	}
@@ -163,18 +191,16 @@ func (h *Handler) listRepos(w http.ResponseWriter, r *http.Request, token string
 		}
 	}
 	// Appearing in /user/repos is not proof of access: probe each candidate
-	// with the caller's own token (cached per token and repository).
+	// with the caller's own token (cached per token and repository). The
+	// probes as a whole are bounded; ones still running when the bound is
+	// reached finish in the background and are cached for the retry.
+	ctx, cancel := context.WithTimeout(r.Context(), h.probeBudget())
+	defer cancel()
 	readable := out[:0]
 	for _, id := range out {
-		ok, err := h.GitHub.CanReadIssues(r.Context(), token, id)
-		if errors.Is(err, auth.ErrBusy) {
-			w.Header().Set("Retry-After", "2")
-			http.Error(w, "busy, retry shortly", http.StatusServiceUnavailable)
-			return
-		}
+		ok, err := h.GitHub.CanReadIssues(ctx, token, id)
 		if err != nil {
-			authLog.Printf("auth: probe repo %d: %v", id, err)
-			http.Error(w, "bad gateway", http.StatusBadGateway)
+			authFailed(w, "probe repo "+strconv.FormatInt(id, 10), err)
 			return
 		}
 		if ok {
@@ -210,15 +236,11 @@ func (h *Handler) repoIssues(w http.ResponseWriter, r *http.Request, path, token
 	if h.Local == nil {
 		// "Appears in /user/repos" is not access: ask GitHub for the repo's
 		// issues with the caller's token (cached).
-		ok, err := h.GitHub.CanReadIssues(r.Context(), token, repoID)
-		if errors.Is(err, auth.ErrBusy) {
-			w.Header().Set("Retry-After", "2")
-			http.Error(w, "busy, retry shortly", http.StatusServiceUnavailable)
-			return
-		}
+		ctx, cancel := context.WithTimeout(r.Context(), h.probeBudget())
+		ok, err := h.GitHub.CanReadIssues(ctx, token, repoID)
+		cancel()
 		if err != nil {
-			authLog.Printf("auth: probe repo %d: %v", repoID, err)
-			http.Error(w, "bad gateway", http.StatusBadGateway)
+			authFailed(w, "probe repo "+strconv.FormatInt(repoID, 10), err)
 			return
 		}
 		if !ok {
@@ -238,7 +260,6 @@ func (h *Handler) repoIssues(w http.ResponseWriter, r *http.Request, path, token
 			http.Error(w, "bad wait_after", http.StatusBadRequest)
 			return
 		}
-		readlimit.Clear(w) // the server's read deadline would cancel the long poll
 		if !h.waitForRevision(r, repoID, after) {
 			return // client went away
 		}

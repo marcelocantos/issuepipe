@@ -35,7 +35,7 @@ type serveArgs struct {
 	// CarToken the bearer secret its one replica presents.
 	Cars     *tesla.Store
 	CarToken string
-	// ReadDeadline bounds how long a client may take to send any request.
+	// ReadDeadline bounds how long a client may take to send a request body.
 	// Zero means readlimit.Default.
 	ReadDeadline time.Duration
 }
@@ -100,15 +100,16 @@ func listen(args serveArgs) (*listener, error) {
 		_, _ = w.Write([]byte("ok"))
 	})
 	srv := &http.Server{
-		// One read deadline for every route, 404s and early 401s included;
-		// long-poll handlers clear it once they have read the request.
+		// One body deadline for every route, 404s and early 401s included,
+		// set only while a body is unread (see readlimit). Not ReadTimeout:
+		// that runs from the request's first byte to the handler's end, so
+		// it would cut the car pipe's and wait_after's long polls.
 		Handler:           readlimit.Wrap(mux, readDeadline),
 		ReadHeaderTimeout: 10 * time.Second,
-		// Body deadlines are per handler (webhook, ingest): a server-wide
-		// ReadTimeout would also cut the car pipe's long-lived poll.
 		// Fly's proxy drops an idle connection at 60 s; a keep-alive one
-		// that outlives that is dead weight. (No WriteTimeout: the car
-		// pipe's long poll answers after up to 25 s.)
+		// that outlives that is dead weight. (No WriteTimeout: it too runs
+		// from the request's start, and the long polls answer after up to
+		// 60 s.)
 		IdleTimeout: 90 * time.Second,
 	}
 	go func() {
