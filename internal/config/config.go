@@ -5,6 +5,7 @@ package config
 
 import (
 	"fmt"
+	"net"
 	"os"
 	"strconv"
 	"strings"
@@ -37,6 +38,10 @@ type Config struct {
 	// Fly's proxy sends a PROXY protocol v2 header on the telemetry port.
 	// It must match fly.toml's handlers for that port.
 	TeslaProxyProto bool
+	// TeslaProxyPeers (TESLA_TELEMETRY_PROXY_PEERS, comma-separated CIDR
+	// ranges or addresses) are the peers a PROXY header is believed from.
+	// Empty keeps the default: private, loopback and link-local space.
+	TeslaProxyPeers []string
 	// TeslaCertPEM and TeslaKeyPEM are the telemetry server's certificate
 	// (with its CA chain) and private key, both PEM. Fly secrets.
 	TeslaCertPEM string
@@ -77,6 +82,24 @@ func FromEnv() (Config, error) {
 		c.TeslaProblems = append(c.TeslaProblems, "TESLA_TELEMETRY_PROXY_PROTO must be v2 or empty: the telemetry listener is off")
 		c.TeslaCertPEM, c.TeslaKeyPEM = "", ""
 	}
+	for _, p := range strings.Split(os.Getenv("TESLA_TELEMETRY_PROXY_PEERS"), ",") {
+		if p = strings.TrimSpace(p); p != "" {
+			c.TeslaProxyPeers = append(c.TeslaProxyPeers, p)
+		}
+	}
+	if len(c.TeslaProxyPeers) > 0 {
+		for _, p := range c.TeslaProxyPeers {
+			if !validPeer(p) {
+				c.TeslaProblems = append(c.TeslaProblems, fmt.Sprintf("TESLA_TELEMETRY_PROXY_PEERS entry %q is not an address or CIDR range: the telemetry listener is off", p))
+				c.TeslaCertPEM, c.TeslaKeyPEM = "", ""
+				break
+			}
+		}
+		if !c.TeslaProxyProto {
+			c.TeslaProblems = append(c.TeslaProblems, "TESLA_TELEMETRY_PROXY_PEERS is set without TESLA_TELEMETRY_PROXY_PROTO=v2: it is ignored")
+			c.TeslaProxyPeers = nil
+		}
+	}
 	for _, vin := range strings.Split(os.Getenv("TESLA_VINS"), ",") {
 		if vin = strings.TrimSpace(vin); vin != "" {
 			c.TeslaVINs = append(c.TeslaVINs, vin)
@@ -114,4 +137,13 @@ func envOr(key, def string) string {
 		return v
 	}
 	return def
+}
+
+// validPeer reports whether p is an IP address or a CIDR range.
+func validPeer(p string) bool {
+	if net.ParseIP(p) != nil {
+		return true
+	}
+	_, _, err := net.ParseCIDR(p)
+	return err == nil
 }

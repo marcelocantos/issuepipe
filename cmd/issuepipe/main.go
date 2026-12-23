@@ -111,7 +111,7 @@ func main() {
 	ctx, stop := context.WithCancel(context.Background())
 	defer stop()
 	if cfg.TeslaCertPEM != "" && cars != nil {
-		if err := startTelemetry(ctx, cfg.TeslaTelemetryAddr, cfg.TeslaCertPEM, cfg.TeslaKeyPEM, cfg.TeslaVINs, cfg.TeslaProxyProto, cars); err != nil {
+		if err := startTelemetry(ctx, cfg.TeslaTelemetryAddr, cfg.TeslaCertPEM, cfg.TeslaKeyPEM, cfg.TeslaVINs, cfg.TeslaProxyProto, cfg.TeslaProxyPeers, cars); err != nil {
 			log.Printf("TESLA DISABLED (webhooks unaffected): telemetry listener: %v", err)
 		}
 	}
@@ -129,7 +129,7 @@ func main() {
 // port. A bad certificate or a busy port is an error the caller reports
 // loudly: it must not stop the webhook service, so it is not fatal here.
 // A listener that fails once it is running is logged the same way.
-func startTelemetry(ctx context.Context, addr, certPEM, keyPEM string, allowed []string, proxyProto bool, cars *tesla.Store) error {
+func startTelemetry(ctx context.Context, addr, certPEM, keyPEM string, allowed []string, proxyProto bool, proxyPeers []string, cars *tesla.Store) error {
 	cert, err := tls.X509KeyPair([]byte(certPEM), []byte(keyPEM))
 	if err != nil {
 		return fmt.Errorf("certificate: %w", err)
@@ -146,7 +146,7 @@ func startTelemetry(ctx context.Context, addr, certPEM, keyPEM string, allowed [
 	if err != nil {
 		return fmt.Errorf("listen: %w", err)
 	}
-	t := &tesla.Telemetry{Store: cars, VINs: vins, ClientCAs: cas, Certificate: cert, ProxyProtocol: proxyProto}
+	t := &tesla.Telemetry{Store: cars, VINs: vins, ClientCAs: cas, Certificate: cert, ProxyProtocol: proxyProto, ProxyPeers: proxyPeers}
 	log.Printf("tesla telemetry listening on %s (%d cars allowed; %s)", addr, len(vins), t.Mode())
 	go func() {
 		if err := t.Serve(ctx, ln); err != nil {
@@ -195,6 +195,9 @@ FLY MODE ENVIRONMENT:
     TESLA_TELEMETRY_CERT      Telemetry server certificate chain, PEM
     TESLA_TELEMETRY_KEY       Telemetry server private key, PEM
     TESLA_TELEMETRY_PROXY_PROTO  v2 when Fly sends a PROXY header (fly.toml)
+    TESLA_TELEMETRY_PROXY_PEERS  Peers (CIDRs or addresses, comma separated) a
+                              PROXY header is believed from (default: private,
+                              loopback and link-local space)
     TESLA_VINS                Allowed cars, comma separated
     JEVONS_CAR_TOKEN          Bearer secret for POST /v1/pipe/car
 

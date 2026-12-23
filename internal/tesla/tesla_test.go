@@ -16,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"math/big"
 	"net"
 	"net/http"
@@ -774,6 +775,49 @@ func TestProxyHeaderFromAStrangerIsDropped(t *testing.T) {
 		t.Error("a headerless connection from a peer outside the list was kept")
 	}
 }
+
+// The line for a dropped stranger names the peer, so Fly's proxy source can
+// be read off the log if it ever lands outside the default peers.
+func TestDroppedPeerIsLoggedWithItsAddress(t *testing.T) {
+	var buf lockedBuf
+	old := log.Writer()
+	log.SetOutput(&buf)
+	defer log.SetOutput(old)
+	r := newRigWith(t, func(tel *tesla.Telemetry) {
+		tel.ProxyProtocol = true
+		tel.ProxyPeers = []string{"203.0.113.0/24"}
+	}, testVIN)
+	if !closedSoon(t, r.addr, nil) {
+		t.Fatal("a connection from outside the peers was kept")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for !strings.Contains(buf.String(), "dropped a connection from 127.0.0.1, outside the PROXY peers") {
+		if time.Now().After(deadline) {
+			t.Fatalf("no line naming the peer; log: %q", buf.String())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestModeNamesTheConfiguredPeers(t *testing.T) {
+	def := (&tesla.Telemetry{ProxyProtocol: true}).Mode()
+	set := (&tesla.Telemetry{ProxyProtocol: true, ProxyPeers: []string{"172.19.0.0/16", "198.51.100.9"}}).Mode()
+	if !strings.Contains(def, "private peers only (default)") || !strings.Contains(set, "172.19.0.0/16, 198.51.100.9") {
+		t.Errorf("modes: %q / %q", def, set)
+	}
+}
+
+type lockedBuf struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (l *lockedBuf) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+func (l *lockedBuf) String() string { l.mu.Lock(); defer l.mu.Unlock(); return l.b.String() }
 
 func TestProxyPeersMustParse(t *testing.T) {
 	tel := &tesla.Telemetry{ProxyProtocol: true, ProxyPeers: []string{"not-an-address"}}

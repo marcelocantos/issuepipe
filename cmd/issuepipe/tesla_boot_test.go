@@ -24,7 +24,7 @@ func TestBadTelemetryCertificateIsAnErrorNotAnExit(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer cars.Close()
-	if err := startTelemetry(context.Background(), "127.0.0.1:0", "not a cert", "not a key", []string{"V"}, false, cars); err == nil {
+	if err := startTelemetry(context.Background(), "127.0.0.1:0", "not a cert", "not a key", []string{"V"}, false, nil, cars); err == nil {
 		t.Fatal("a bad certificate was accepted")
 	}
 }

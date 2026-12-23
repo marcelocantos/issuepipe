@@ -10,7 +10,7 @@ import (
 
 func env(t *testing.T, kv map[string]string) {
 	t.Helper()
-	for _, k := range []string{"TESLA_TELEMETRY_CERT", "TESLA_TELEMETRY_KEY", "TESLA_VINS", "JEVONS_CAR_TOKEN", "TESLA_TELEMETRY_PROXY_PROTO"} {
+	for _, k := range []string{"TESLA_TELEMETRY_CERT", "TESLA_TELEMETRY_KEY", "TESLA_VINS", "JEVONS_CAR_TOKEN", "TESLA_TELEMETRY_PROXY_PROTO", "TESLA_TELEMETRY_PROXY_PEERS"} {
 		t.Setenv(k, "")
 	}
 	t.Setenv("GITHUB_WEBHOOK_SECRET", "sekrit")
@@ -64,5 +64,41 @@ func TestWebhookSecretIsStillRequired(t *testing.T) {
 	t.Setenv("GITHUB_WEBHOOK_SECRET", "")
 	if _, err := FromEnv(); err == nil {
 		t.Fatal("no webhook secret was accepted")
+	}
+}
+
+func TestProxyPeersOverride(t *testing.T) {
+	base := map[string]string{"TESLA_TELEMETRY_CERT": "c", "TESLA_TELEMETRY_KEY": "k", "TESLA_VINS": "A", "TESLA_TELEMETRY_PROXY_PROTO": "v2"}
+	with := func(peers string) map[string]string {
+		m := map[string]string{"TESLA_TELEMETRY_PROXY_PEERS": peers}
+		for k, v := range base {
+			m[k] = v
+		}
+		return m
+	}
+
+	env(t, base)
+	if c, err := FromEnv(); err != nil || len(c.TeslaProxyPeers) != 0 || len(c.TeslaProblems) != 0 {
+		t.Errorf("default: %+v %v", c, err)
+	}
+
+	env(t, with(" 172.19.0.0/16 , 2001:db8::/32,198.51.100.9 ,"))
+	c, err := FromEnv()
+	if err != nil || len(c.TeslaProblems) != 0 || len(c.TeslaProxyPeers) != 3 || c.TeslaProxyPeers[0] != "172.19.0.0/16" || c.TeslaCertPEM == "" {
+		t.Errorf("override: %+v %v", c, err)
+	}
+
+	env(t, with("172.19.0.0/16,nonsense"))
+	c, err = FromEnv()
+	if err != nil || len(c.TeslaProblems) != 1 || !strings.Contains(c.TeslaProblems[0], "nonsense") || c.TeslaCertPEM != "" {
+		t.Errorf("bad entry must switch the listener off and say so: %+v %v", c, err)
+	}
+
+	m := with("172.19.0.0/16")
+	delete(m, "TESLA_TELEMETRY_PROXY_PROTO")
+	env(t, m)
+	c, err = FromEnv()
+	if err != nil || len(c.TeslaProblems) != 1 || !strings.Contains(c.TeslaProblems[0], "ignored") || len(c.TeslaProxyPeers) != 0 || c.TeslaCertPEM == "" {
+		t.Errorf("peers without PROXY proto: %+v %v", c, err)
 	}
 }

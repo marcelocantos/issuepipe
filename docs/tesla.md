@@ -45,7 +45,11 @@ car's certificate is checked is bounded:
   text header, is closed unread), and a header is believed only from a
   private, loopback or link-local peer (Fly's proxy reaches the machine
   over its private network); a connection from anywhere else is dropped at
-  accept and counted in a log line. It does not tell Fly's proxy from
+  accept and counted in a log line that names the peer. The default can be
+  replaced with `TESLA_TELEMETRY_PROXY_PEERS` (comma-separated CIDR ranges
+  or addresses; `fly secrets set` or `fly.toml` `[env]`); a bad entry
+  switches the listener off with a loud line, and the startup mode line
+  names the peers in force. It does not tell Fly's proxy from
   another app on the same private network. One client address holds at
   most **6** connections (an IPv6 client is one address per /64, since a
   host owns the whole /64); beyond that a connection is closed as soon as

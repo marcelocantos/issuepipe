@@ -15,6 +15,7 @@ import (
 	"net"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -163,7 +164,7 @@ func (t *Telemetry) proxyPolicy() (proxyproto.ConnPolicyFunc, error) {
 				return proxyproto.REQUIRE, nil
 			}
 		}
-		t.notPeer.Printf("telemetry: dropped a connection from outside the PROXY peers (%d so far)", t.notPeerCount.Add(1))
+		t.notPeer.Printf("telemetry: dropped a connection from %s, outside the PROXY peers (%d so far); if this is Fly's proxy, set TESLA_TELEMETRY_PROXY_PEERS to its range", ip, t.notPeerCount.Add(1))
 		return proxyproto.REJECT, fmt.Errorf("%w: not a PROXY peer", proxyproto.ErrInvalidUpstream)
 	}, nil
 }
@@ -182,7 +183,11 @@ func (t *Telemetry) Mode() string {
 	if !t.ProxyProtocol {
 		return "PROXY protocol OFF: every connection seems to come from Fly's proxy, so the per-address bound is inactive (a fly.toml proxy_proto handler would then make every handshake fail)"
 	}
-	return fmt.Sprintf("PROXY protocol v2 REQUIRED from private peers only; at most %d connections per client address (IPv6 per /64)", maxPerAddr)
+	peers := "private peers only (default)"
+	if len(t.ProxyPeers) > 0 {
+		peers = "peers " + strings.Join(t.ProxyPeers, ", ") + " only"
+	}
+	return fmt.Sprintf("PROXY protocol v2 REQUIRED from %s; at most %d connections per client address (IPv6 per /64)", peers, maxPerAddr)
 }
 
 // TLSConfig is the server side of the car's mutual TLS.
