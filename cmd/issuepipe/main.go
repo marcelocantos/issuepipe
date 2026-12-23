@@ -70,11 +70,18 @@ func main() {
 	}
 	defer catalog.Close()
 
+	// Nothing about the Tesla path may take the webhook service down: each
+	// failure here switches the car feed off, loudly, and serving goes on.
+	for _, problem := range cfg.TeslaProblems {
+		log.Printf("TESLA DISABLED (webhooks unaffected): %s", problem)
+	}
 	cars, err := tesla.OpenStore(cfg.DataDir)
 	if err != nil {
-		log.Fatalf("car store: %v", err)
+		log.Printf("TESLA DISABLED (webhooks unaffected): car store: %v", err)
+		cars = nil
+	} else {
+		defer cars.Close()
 	}
-	defer cars.Close()
 
 	args := serveArgs{
 		ListenAddr:    cfg.ListenAddr,
@@ -103,8 +110,10 @@ func main() {
 
 	ctx, stop := context.WithCancel(context.Background())
 	defer stop()
-	if cfg.TeslaCertPEM != "" {
-		startTelemetry(ctx, cfg.TeslaTelemetryAddr, cfg.TeslaCertPEM, cfg.TeslaKeyPEM, cfg.TeslaVINs, cars)
+	if cfg.TeslaCertPEM != "" && cars != nil {
+		if err := startTelemetry(ctx, cfg.TeslaTelemetryAddr, cfg.TeslaCertPEM, cfg.TeslaKeyPEM, cfg.TeslaVINs, cars); err != nil {
+			log.Printf("TESLA DISABLED (webhooks unaffected): telemetry listener: %v", err)
+		}
 	}
 
 	sig := make(chan os.Signal, 1)
@@ -117,16 +126,17 @@ func main() {
 }
 
 // startTelemetry serves the cars' mutual-TLS stream on its own raw TCP
-// port. A bad certificate or a busy port is fatal: a deploy that cannot
-// take the stream must not look healthy.
-func startTelemetry(ctx context.Context, addr, certPEM, keyPEM string, allowed []string, cars *tesla.Store) {
+// port. A bad certificate or a busy port is an error the caller reports
+// loudly: it must not stop the webhook service, so it is not fatal here.
+// A listener that fails once it is running is logged the same way.
+func startTelemetry(ctx context.Context, addr, certPEM, keyPEM string, allowed []string, cars *tesla.Store) error {
 	cert, err := tls.X509KeyPair([]byte(certPEM), []byte(keyPEM))
 	if err != nil {
-		log.Fatalf("telemetry certificate: %v", err)
+		return fmt.Errorf("certificate: %w", err)
 	}
 	cas, err := tesla.TeslaClientCAs()
 	if err != nil {
-		log.Fatalf("telemetry: %v", err)
+		return err
 	}
 	vins := make(map[string]bool, len(allowed))
 	for _, v := range allowed {
@@ -134,15 +144,16 @@ func startTelemetry(ctx context.Context, addr, certPEM, keyPEM string, allowed [
 	}
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
-		log.Fatalf("telemetry listen: %v", err)
+		return fmt.Errorf("listen: %w", err)
 	}
 	t := &tesla.Telemetry{Store: cars, VINs: vins, ClientCAs: cas, Certificate: cert}
 	log.Printf("tesla telemetry listening on %s (%d cars allowed)", addr, len(vins))
 	go func() {
 		if err := t.Serve(ctx, ln); err != nil {
-			log.Fatalf("telemetry: %v", err)
+			log.Printf("TESLA DISABLED (webhooks unaffected): telemetry listener stopped: %v", err)
 		}
 	}()
+	return nil
 }
 
 const helpText = `issuepipe — Fly-hosted sqlpipe Master for GitHub issue webhooks

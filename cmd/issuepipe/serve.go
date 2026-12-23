@@ -79,10 +79,10 @@ func listen(args serveArgs) (*listener, error) {
 		Secret:  args.WebhookSecret,
 		Catalog: args.Catalog,
 	})
-	mux.Handle("/v1/", http.StripPrefix("", &api.Handler{
+	mux.Handle("/v1/", &api.Handler{
 		Catalog: args.Catalog,
 		GitHub:  args.GitHub,
-	}))
+	})
 	mux.HandleFunc(tesla.PublicKeyPath, tesla.PublicKey)
 	if args.Cars != nil {
 		mux.Handle("/v1/pipe/car", &tesla.PipeHandler{Store: args.Cars, Token: args.CarToken})

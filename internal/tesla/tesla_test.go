@@ -13,6 +13,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/binary"
+	"fmt"
 	"io"
 	"math/big"
 	"net"
@@ -20,6 +21,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -85,7 +87,10 @@ type rig struct {
 	carKey   *ecdsa.PrivateKey
 }
 
-func newRig(t *testing.T, allowed ...string) *rig {
+func newRig(t *testing.T, allowed ...string) *rig { return newRigWith(t, nil, allowed...) }
+
+// newRigWith is newRig with a chance to set the listener's bounds first.
+func newRigWith(t *testing.T, tune func(*tesla.Telemetry), allowed ...string) *rig {
 	t.Helper()
 	store, err := tesla.OpenStore(t.TempDir())
 	if err != nil {
@@ -109,6 +114,9 @@ func newRig(t *testing.T, allowed ...string) *rig {
 		VINs:        vins,
 		ClientCAs:   cars,
 		Certificate: leaf(t, srvCA, srvKey, "telemetry", x509.ExtKeyUsageServerAuth, net.IPv4(127, 0, 0, 1)),
+	}
+	if tune != nil {
+		tune(tel)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
@@ -369,5 +377,224 @@ func TestReplicaFollowsTheCar(t *testing.T) {
 	}
 	if time.Since(start) > 1500*time.Millisecond {
 		t.Fatalf("long poll took %v; it should answer on the change", time.Since(start))
+	}
+}
+
+// Unauthenticated connections are bounded and time out: a flood of silent
+// TCP connections holds at most MaxPending places, each for the handshake
+// limit, and a car gets in once they are gone.
+func TestSilentConnectionsAreBoundedAndTimeOut(t *testing.T) {
+	r := newRigWith(t, func(tel *tesla.Telemetry) {
+		tel.MaxPending = 3
+		tel.HandshakeTimeout = 700 * time.Millisecond
+	}, testVIN)
+	var idle []net.Conn
+	for range 3 {
+		c, err := net.Dial("tcp", r.addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		idle = append(idle, c)
+	}
+	defer func() {
+		for _, c := range idle {
+			c.Close()
+		}
+	}()
+	time.Sleep(100 * time.Millisecond) // let the server accept all three
+	car := leaf(t, r.carCA, r.carKey, testVIN, x509.ExtKeyUsageClientAuth, nil)
+	start := time.Now()
+	// While the three silent ones hold the places the car's handshake
+	// cannot start: it only gets in after they time out.
+	d := websocket.Dialer{TLSClientConfig: &tls.Config{RootCAs: r.serverCA, Certificates: []tls.Certificate{car}}, HandshakeTimeout: 200 * time.Millisecond}
+	if ws, _, err := d.Dial("wss://"+r.addr+"/", nil); err == nil {
+		ws.Close()
+		t.Fatal("a fourth connection was served while three silent ones held every place")
+	}
+	var ws *websocket.Conn
+	var err error
+	for time.Since(start) < 5*time.Second {
+		if ws, _, err = r.dial(t, &car); err == nil {
+			break
+		}
+	}
+	if err != nil {
+		t.Fatalf("the car never got in after the silent connections timed out: %v", err)
+	}
+	ws.Close()
+	if time.Since(start) < 500*time.Millisecond {
+		t.Fatalf("the car got in after %v, before the silent connections' handshake limit", time.Since(start))
+	}
+	// And the server closed the silent ones itself.
+	_ = idle[0].SetReadDeadline(time.Now().Add(3 * time.Second))
+	if _, err := idle[0].Read(make([]byte, 1)); err == nil {
+		t.Fatal("a silent connection was left open")
+	}
+}
+
+func TestLoggingIsRateLimited(t *testing.T) {
+	var mu sync.Mutex
+	var lines []string
+	l := &tesla.RateLog{Every: 200 * time.Millisecond, Burst: 3, Out: func(f string, a ...any) {
+		mu.Lock()
+		lines = append(lines, fmt.Sprintf(f, a...))
+		mu.Unlock()
+	}}
+	for i := range 100 {
+		l.Printf("handshake failed %d", i)
+	}
+	mu.Lock()
+	n := len(lines)
+	mu.Unlock()
+	if n != 3 {
+		t.Fatalf("%d lines in one window, want 3", n)
+	}
+	time.Sleep(250 * time.Millisecond)
+	l.Printf("later")
+	mu.Lock()
+	defer mu.Unlock()
+	if len(lines) != 5 || !strings.Contains(lines[3], "97 more") || lines[4] != "later" {
+		t.Fatalf("lines = %q", lines)
+	}
+}
+
+// A field number this build does not know is skipped, not stored under its
+// number; text out of bounds is not stored either.
+func TestUnknownFieldNumbersAreSkipped(t *testing.T) {
+	str := func(s string) *protos.Value { return &protos.Value{Value: &protos.Value_StringValue{StringValue: s}} }
+	got := tesla.Signals(&protos.Payload{Data: []*protos.Datum{
+		datum(protos.Field_VehicleName, str("Rosie")),
+		datum(protos.Field(987654), str("junk")),
+		datum(protos.Field(-1), str("junk")),
+	}})
+	if len(got) != 1 || got[0].Field != "VehicleName" {
+		t.Fatalf("signals = %+v", got)
+	}
+	store, err := tesla.OpenStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	err = store.Record(testVIN, 1, 1, []tesla.Signal{
+		{"Soc", "float", "80"},
+		{"987654", "string", "x"},
+		{"Gear", "string", strings.Repeat("x", 5000)},
+		{"Gear2", "who-knows", "x"},
+		{"Bad Name", "string", "x"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	held, _ := store.Signals(testVIN)
+	if len(held) != 2 {
+		t.Fatalf("held %v", held)
+	}
+	if _, ok := held["Soc"]; !ok {
+		t.Fatalf("held %v", held)
+	}
+}
+
+// A car that reconnects before its old socket times out stays connected
+// when the old one closes; a record marks it connected whatever the order.
+func TestOverlappingConnectionsKeepTheCarConnected(t *testing.T) {
+	r := newRig(t, testVIN)
+	car := leaf(t, r.carCA, r.carKey, testVIN, x509.ExtKeyUsageClientAuth, nil)
+	old, _, err := r.dial(t, &car)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fresh, _, err := r.dial(t, &car)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fresh.Close()
+	waitConnected := func(want bool) {
+		t.Helper()
+		var got bool
+		for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+			if got, _ = r.store.IsConnected(testVIN); got == want {
+				return
+			}
+		}
+		t.Fatalf("connected = %v, want %v", got, want)
+	}
+	waitConnected(true)
+	old.Close()
+	time.Sleep(300 * time.Millisecond) // the server notices the close
+	waitConnected(true)
+	fresh.Close()
+	waitConnected(false)
+
+	// Record alone puts it back, so a record is never from a car shown gone.
+	if err := r.store.Record(testVIN, 5, 5, []tesla.Signal{{"Soc", "float", "1"}}); err != nil {
+		t.Fatal(err)
+	}
+	waitConnected(true)
+}
+
+func TestOneCarCannotTakeEveryPlace(t *testing.T) {
+	r := newRig(t, testVIN)
+	car := leaf(t, r.carCA, r.carKey, testVIN, x509.ExtKeyUsageClientAuth, nil)
+	var open []*websocket.Conn
+	defer func() {
+		for _, c := range open {
+			c.Close()
+		}
+	}()
+	var refusal int
+	for range 6 {
+		ws, resp, err := r.dial(t, &car)
+		if err != nil {
+			if resp != nil {
+				refusal = resp.StatusCode
+			}
+			break
+		}
+		open = append(open, ws)
+	}
+	if len(open) != 3 || refusal != http.StatusServiceUnavailable {
+		t.Fatalf("%d sockets for one car, then %d", len(open), refusal)
+	}
+}
+
+// car.db has one queue of changes: a second follower is refused, visibly,
+// while another holds the feed or has just had it; the same follower is
+// not, and neither is another once the lease runs out.
+func TestASecondFollowerIsRefused(t *testing.T) {
+	store, err := tesla.OpenStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	h := &tesla.PipeHandler{Store: store, Token: token, Wait: 400 * time.Millisecond, Lease: 300 * time.Millisecond}
+	post := func(follower string) int {
+		req := httptest.NewRequest(http.MethodPost, "/v1/pipe/car", nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		if follower != "" {
+			req.Header.Set(tesla.FollowerHeader, follower)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec.Code
+	}
+	first := make(chan int, 1)
+	go func() { first <- post("mac-1") }() // a long poll, 400 ms
+	time.Sleep(100 * time.Millisecond)
+	if got := post("stranger"); got != http.StatusConflict {
+		t.Fatalf("a second follower mid-poll got %d, want 409", got)
+	}
+	if got := <-first; got != http.StatusOK {
+		t.Fatalf("the first follower got %d", got)
+	}
+	if got := post("stranger"); got != http.StatusConflict {
+		t.Fatalf("a second follower just after the first got %d, want 409", got)
+	}
+	// The holder asks again at once, as the Mac does: served.
+	if got := post("mac-1"); got != http.StatusOK {
+		t.Fatalf("the same follower got %d", got)
+	}
+	time.Sleep(350 * time.Millisecond)
+	if got := post("stranger"); got != http.StatusOK {
+		t.Fatalf("a follower after the lease got %d", got)
 	}
 }

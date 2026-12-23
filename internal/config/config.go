@@ -43,6 +43,11 @@ type Config struct {
 	// CarPipeToken is the bearer secret the owner's Mac presents on
 	// POST /v1/pipe/car. Empty disables that endpoint. A Fly secret.
 	CarPipeToken string
+	// TeslaProblems are the reasons part of the Tesla path was switched
+	// off because its settings were wrong. A Tesla misconfiguration never
+	// stops the GitHub webhook service: the caller logs each of these
+	// loudly and carries on.
+	TeslaProblems []string
 }
 
 // FromEnv loads Config from environment variables.
@@ -65,14 +70,19 @@ func FromEnv() (Config, error) {
 			c.TeslaVINs = append(c.TeslaVINs, vin)
 		}
 	}
+	// A wrong Tesla setting switches that part off and says so; it is not an
+	// error, so the webhook service this process exists for still starts.
 	if (c.TeslaCertPEM == "") != (c.TeslaKeyPEM == "") {
-		return Config{}, fmt.Errorf("TESLA_TELEMETRY_CERT and TESLA_TELEMETRY_KEY must be set together")
+		c.TeslaProblems = append(c.TeslaProblems, "TESLA_TELEMETRY_CERT and TESLA_TELEMETRY_KEY must be set together: the telemetry listener is off")
+		c.TeslaCertPEM, c.TeslaKeyPEM = "", ""
 	}
 	if c.TeslaCertPEM != "" && len(c.TeslaVINs) == 0 {
-		return Config{}, fmt.Errorf("TESLA_VINS is required when the telemetry listener is configured")
+		c.TeslaProblems = append(c.TeslaProblems, "TESLA_VINS is required when the telemetry listener is configured: the telemetry listener is off")
+		c.TeslaCertPEM, c.TeslaKeyPEM = "", ""
 	}
 	if c.CarPipeToken != "" && len(c.CarPipeToken) < 32 {
-		return Config{}, fmt.Errorf("JEVONS_CAR_TOKEN must be at least 32 characters")
+		c.TeslaProblems = append(c.TeslaProblems, "JEVONS_CAR_TOKEN must be at least 32 characters: POST /v1/pipe/car is off")
+		c.CarPipeToken = ""
 	}
 	if v := os.Getenv("BACKFILL_ON_START"); v != "" {
 		b, err := strconv.ParseBool(v)

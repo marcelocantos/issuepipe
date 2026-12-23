@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/marcelocantos/sqlpipe/go/sqlpipe"
 )
@@ -128,18 +129,50 @@ func (s *Store) Connected(vin string, on bool, at int64) error {
 	})
 }
 
+const (
+	// maxFieldLen and maxValueLen bound a row's text. The longest real
+	// value is a destination's name.
+	maxFieldLen = 64
+	maxValueLen = 1024
+)
+
+var knownKinds = map[string]bool{"string": true, "int": true, "float": true, "bool": true, "location": true, "enum": true, "invalid": true}
+
+// storable is whether a signal may become a row: a plain field name, a
+// known kind and a value within bounds. Signals reach Record from a car's
+// own record, which is input, not a promise.
+func storable(sig Signal) bool {
+	if sig.Field == "" || len(sig.Field) > maxFieldLen || !knownKinds[sig.Kind] || len(sig.Value) > maxValueLen {
+		return false
+	}
+	for _, r := range sig.Field {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_') {
+			return false
+		}
+	}
+	return utf8.ValidString(sig.Value)
+}
+
 // Record writes one telemetry record's values. A value equal to the one
 // held is not rewritten, so a car that resends the same state makes no
 // change for the replica to carry. seen_at moves at most once a minute
-// for the same reason.
+// for the same reason. A record can only come from an open connection, so
+// it also marks the car connected: with overlapping connections, one
+// closing must not leave a car that is still talking shown as gone.
 func (s *Store) Record(vin string, createdAt, receivedAt int64, signals []Signal) error {
 	return s.tx(func(tx *sqlpipe.Tx) error {
 		if err := tx.Exec(`INSERT INTO vehicle (vin, connected, connected_changed_at, seen_at) VALUES (?, 1, ?, ?)
-			ON CONFLICT(vin) DO UPDATE SET seen_at = excluded.seen_at
-			WHERE excluded.seen_at - seen_at >= 60000`, vin, receivedAt, receivedAt); err != nil {
+			ON CONFLICT(vin) DO UPDATE SET
+			  seen_at = CASE WHEN excluded.seen_at - seen_at >= 60000 THEN excluded.seen_at ELSE seen_at END,
+			  connected = 1,
+			  connected_changed_at = CASE WHEN connected = 0 THEN excluded.seen_at ELSE connected_changed_at END
+			WHERE connected = 0 OR excluded.seen_at - seen_at >= 60000`, vin, receivedAt, receivedAt); err != nil {
 			return err
 		}
 		for _, sig := range signals {
+			if !storable(sig) {
+				continue
+			}
 			if err := tx.Exec(`INSERT INTO signal (vin, field, kind, value, created_at) VALUES (?, ?, ?, ?, ?)
 				ON CONFLICT(vin, field) DO UPDATE SET kind = excluded.kind, value = excluded.value, created_at = excluded.created_at
 				WHERE (kind, value) IS NOT (excluded.kind, excluded.value) AND excluded.created_at >= created_at`,
@@ -168,4 +201,17 @@ func (s *Store) Signals(vin string) (map[string]Signal, error) {
 		out[f] = Signal{Field: f, Kind: k, Value: v}
 	}
 	return out, nil
+}
+
+// Connected reports whether the car is marked as holding a connection. For
+// tests and diagnostics.
+func (s *Store) IsConnected(vin string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	res, err := s.db.Query("SELECT connected FROM vehicle WHERE vin = ?", vin)
+	if err != nil || len(res.Rows) == 0 {
+		return false, err
+	}
+	n, _ := res.Rows[0][0].(int64)
+	return n != 0, nil
 }

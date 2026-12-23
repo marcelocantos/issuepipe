@@ -18,7 +18,34 @@ car ──mTLS, raw TCP :4443──▶ issuepipe (Fly) ── car.db (sqlpipe Ma
 | Public key | `GET /.well-known/appspecific/com.tesla.3p.public-key.pem` | The Fleet API app's command-signing key (prime256v1). Tesla reads it from the app's registered domain. The private half is only in the owner's login keychain. |
 | Telemetry listener | `internal/tesla/telemetry.go`, `TESLA_TELEMETRY_ADDR` (`:8443`), public port 4443 | Terminates the car's mutual TLS itself: the client certificate must chain to Tesla's vehicle CAs (`tesla_prod_ca.crt`, copied from teslamotors/fleet-telemetry) and name a VIN on `TESLA_VINS`. Records are decoded with fleet-telemetry's own `telemetry`, `messages` and `protos` packages and acknowledged as Tesla's server does. |
 | `car.db` | `internal/tesla/store.go`, `$DATA_DIR/car.db` | `vehicle` (one row per VIN: connected, seen_at) and `signal` (one row per VIN and field: kind, value, the car's time). A row is rewritten only when its value changes. |
-| Pipe | `internal/tesla/pipe.go`, `POST /v1/pipe/car` | The sqlpipe exchange for the one replica holding `JEVONS_CAR_TOKEN`. A request with nothing to say waits up to 25 s for the next change. No token configured: 404. |
+| Pipe | `internal/tesla/pipe.go`, `POST /v1/pipe/car` | The sqlpipe exchange for the one replica holding `JEVONS_CAR_TOKEN`. A request with nothing to say waits up to 25 s for the next change. No token configured: 404. **One follower at a time**: `car.db` has one queue of changes, so a second follower would take changes the first never sees. The follower names itself in an `X-Follower` header; while another is mid-request or ended its last request under 10 s ago, a different one gets `409` and a log line. |
+
+## The public port
+
+Port 4443 accepts a TCP connection from anyone, so everything before the
+car's certificate is checked is bounded:
+
+- At most **64 open connections** in the process (`netutil.LimitListener`,
+  below TLS, so a place is held from accept to close), and
+  `[services.concurrency]` in `fly.toml` holds the same 64 at Fly's proxy.
+  The webhook service has its own `[services.concurrency]`, so neither
+  uses the other's allowance, and the two are separate listeners in the
+  process. The kernel queues the rest at no cost to the process.
+- A new connection has **10 s** for its TLS handshake and request headers
+  (`ReadHeaderTimeout`, which net/http also uses as the handshake limit);
+  a silent one is closed and its place freed. `IdleTimeout` is 60 s.
+- After authentication, at most 8 sockets in all and 3 per car.
+- Log lines a stranger can make (handshake failures, a car not on the
+  allowlist) are held to 5 a minute each, with a count of the rest. The
+  refusal log gives a running count, never a VIN.
+- A connection flood cannot be told from the car by address (Fly's proxy
+  is in front of both), so a determined flood can still make a car wait
+  for its place; the car retries on its own schedule.
+- A record's field numbers this build does not know are skipped, and a
+  row with an odd name, an unknown kind or text over 1 KiB is not stored.
+- `connected` is counted per car: a car that reconnects before its old
+  socket times out stays connected when the old one closes, and any record
+  marks it connected.
 
 ## Fly
 
@@ -35,6 +62,11 @@ car ──mTLS, raw TCP :4443──▶ issuepipe (Fly) ── car.db (sqlpipe Ma
   `TESLA_TELEMETRY_CERT`, `TESLA_TELEMETRY_KEY`, `TESLA_VINS`,
   `JEVONS_CAR_TOKEN`. Without the certificate pair the listener does not
   start and the rest of issuepipe runs as before.
+- **A Tesla fault never stops the webhooks.** A wrong setting (a lone
+  certificate or key, no VINs, a short token), a certificate that does not
+  parse, a busy port, an unopenable `car.db` or a listener that fails
+  later each switch the Tesla part off with a `TESLA DISABLED (webhooks
+  unaffected): …` log line, and the process keeps serving GitHub.
 
 ## Certificates
 

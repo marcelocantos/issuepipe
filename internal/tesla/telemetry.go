@@ -15,6 +15,7 @@ import (
 	"net"
 	"net/http"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -23,6 +24,7 @@ import (
 	"github.com/teslamotors/fleet-telemetry/messages"
 	"github.com/teslamotors/fleet-telemetry/protos"
 	"github.com/teslamotors/fleet-telemetry/telemetry"
+	"golang.org/x/net/netutil"
 	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
@@ -43,8 +45,22 @@ func TeslaClientCAs() (*x509.CertPool, error) {
 }
 
 const (
-	// maxConnections bounds open car sockets. Two cars use two.
+	// maxConnections bounds authenticated car sockets. Two cars use two.
 	maxConnections = 8
+	// maxPerVIN bounds one car's sockets: it may reconnect while its old
+	// socket lingers, but not take the others' places.
+	maxPerVIN = 3
+	// maxPending bounds every open connection on the public port, before
+	// authentication included: a TCP connection that has not yet proved
+	// anything holds one of these. Beyond it the kernel queues the rest
+	// and the process spends nothing on them.
+	maxPending = 64
+	// handshakeLimit is how long a new connection has to finish its TLS
+	// handshake and send its request headers; a silent one is closed and
+	// its place freed.
+	handshakeLimit = 10 * time.Second
+	// serverIdle closes a keep-alive connection that has asked nothing.
+	serverIdle = 60 * time.Second
 	// idleLimit closes a socket that has sent nothing for this long; the
 	// car reconnects when it has something to say.
 	idleLimit = 15 * time.Minute
@@ -63,8 +79,19 @@ type Telemetry struct {
 	// Certificate is this server's certificate, the one whose CA chain the
 	// fleet_telemetry_config "ca" field gives the car.
 	Certificate tls.Certificate
+	// MaxPending and HandshakeTimeout override maxPending and
+	// handshakeLimit (tests).
+	MaxPending       int
+	HandshakeTimeout time.Duration
 
-	open atomic.Int32
+	mu      sync.Mutex
+	open    int
+	perVIN  map[string]int
+	refused atomic.Int64
+	// refusals and handshakes are the public port's log lines, each kind
+	// held to a few a minute: anyone on the internet can make them.
+	refusals   RateLog
+	handshakes RateLog
 }
 
 // TLSConfig is the server side of the car's mutual TLS.
@@ -80,10 +107,26 @@ func (t *Telemetry) TLSConfig() *tls.Config {
 // Serve accepts on ln (a plain TCP listener; TLS is added here) until ctx
 // ends.
 func (t *Telemetry) Serve(ctx context.Context, ln net.Listener) error {
+	pending, hs := t.MaxPending, t.HandshakeTimeout
+	if pending <= 0 {
+		pending = maxPending
+	}
+	if hs <= 0 {
+		hs = handshakeLimit
+	}
+	// Under the TLS layer, so a connection holds its place from accept to
+	// close, authenticated or not.
+	ln = netutil.LimitListener(ln, pending)
 	srv := &http.Server{
-		Handler:           t,
-		ReadHeaderTimeout: 10 * time.Second,
-		ErrorLog:          log.Default(),
+		Handler: t,
+		// net/http gives a new TLS connection this long for its handshake
+		// as well as its request headers (ReadHeaderTimeout is its
+		// handshake timeout too): a silent connection is closed then and
+		// its place freed.
+		ReadHeaderTimeout: hs,
+		IdleTimeout:       serverIdle,
+		// Handshake failures are the commonest line a stranger can make.
+		ErrorLog: log.New(&t.handshakes, "", 0),
 	}
 	go func() {
 		<-ctx.Done()
@@ -117,32 +160,23 @@ func (t *Telemetry) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !t.VINs[vin] {
-		// Logged by suffix only: a VIN is the owner's to share.
-		log.Printf("telemetry: refused a car not on the allowlist (…%s)", tail(vin))
+		// Counted, not named: a VIN is the owner's to share, and a stranger
+		// with a valid Tesla certificate could make a line each time.
+		t.refusals.Printf("telemetry: refused a car not on the allowlist (%d so far)", t.refused.Add(1))
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
-	if t.open.Add(1) > maxConnections {
-		t.open.Add(-1)
+	if !t.enter(vin) {
 		http.Error(w, "busy", http.StatusServiceUnavailable)
 		return
 	}
-	defer t.open.Add(-1)
+	defer t.leave(vin)
 	ws, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		return // Upgrade has answered.
 	}
 	defer ws.Close()
 	ws.SetReadLimit(telemetry.SizeLimit + 1024)
-
-	if err := t.Store.Connected(vin, true, time.Now().UnixMilli()); err != nil {
-		log.Printf("telemetry: %v", err)
-	}
-	defer func() {
-		if err := t.Store.Connected(vin, false, time.Now().UnixMilli()); err != nil {
-			log.Printf("telemetry: %v", err)
-		}
-	}()
 
 	lg, err := logger.NewBasicLogrusLogger("tesla-telemetry")
 	if err != nil {
@@ -156,6 +190,44 @@ func (t *Telemetry) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	serializer := telemetry.NewBinarySerializer(identity, nil, lg)
 	t.readLoop(ws, serializer, vin)
+}
+
+// enter admits a socket for vin unless the process or the car is at its
+// bound. The first socket of a car marks it connected; a later one leaves
+// it so.
+func (t *Telemetry) enter(vin string) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.open >= maxConnections || t.perVIN[vin] >= maxPerVIN {
+		return false
+	}
+	if t.perVIN == nil {
+		t.perVIN = map[string]int{}
+	}
+	if t.perVIN[vin] == 0 {
+		if err := t.Store.Connected(vin, true, time.Now().UnixMilli()); err != nil {
+			log.Printf("telemetry: %v", err)
+		}
+	}
+	t.perVIN[vin]++
+	t.open++
+	return true
+}
+
+// leave frees a socket. The car is disconnected only when its last one
+// closes: a car that reconnected before its old socket timed out is
+// still connected.
+func (t *Telemetry) leave(vin string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.open--
+	if t.perVIN[vin]--; t.perVIN[vin] > 0 {
+		return
+	}
+	delete(t.perVIN, vin)
+	if err := t.Store.Connected(vin, false, time.Now().UnixMilli()); err != nil {
+		log.Printf("telemetry: %v", err)
+	}
 }
 
 // readLoop handles each record and answers it. Every record is answered,
@@ -209,17 +281,24 @@ func payloadTime(p *protos.Payload, r *telemetry.Record) int64 {
 
 // Signals turns a record's data into field values. Fields the car sends
 // as invalid are kept as such (kind "invalid"): "no destination" is a
-// fact Jevons needs.
+// fact Jevons needs. A field number this build does not know is skipped:
+// its name would be its number, and a car (or a forged record) could make
+// rows without end.
 func Signals(p *protos.Payload) []Signal {
 	out := make([]Signal, 0, len(p.GetData()))
 	for _, d := range p.GetData() {
-		if d.GetValue() == nil {
+		if d.GetValue() == nil || !knownField(d.GetKey()) {
 			continue
 		}
 		kind, value := valueText(d.GetValue())
 		out = append(out, Signal{Field: d.GetKey().String(), Kind: kind, Value: value})
 	}
 	return out
+}
+
+// knownField is whether f is a field this build's vehicle_data.proto names.
+func knownField(f protos.Field) bool {
+	return f.Descriptor().Values().ByNumber(f.Number()) != nil
 }
 
 func valueText(v *protos.Value) (kind, text string) {
@@ -264,11 +343,4 @@ func floatText(f float64, bits int) (string, string) {
 		return "invalid", ""
 	}
 	return "float", strconv.FormatFloat(f, 'f', -1, bits)
-}
-
-func tail(s string) string {
-	if len(s) <= 4 {
-		return s
-	}
-	return s[len(s)-4:]
 }

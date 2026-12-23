@@ -12,6 +12,7 @@ import (
 	"log"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/marcelocantos/sqlpipe/go/sqlpipe"
@@ -26,19 +27,64 @@ const (
 	// within a second without asking every second. Under Fly's proxy idle
 	// limit (60 s).
 	pipeWait = 25 * time.Second
+	// pipeLease is how long after its last request ends a follower still
+	// holds the feed. The Mac asks again the moment it is answered, so a
+	// gap this long means it has gone (or is backing off after a failure).
+	pipeLease = 10 * time.Second
+	// FollowerHeader names the process asking: any stable random string.
+	FollowerHeader = "X-Follower"
 )
 
 // PipeHandler serves POST /v1/pipe/car: the car.db sqlpipe exchange for
 // the one replica that holds Token. The body and the reply are a batch:
 // a little-endian uint32 count, then each message as sqlpipe serialises
 // it (the same framing as Jevons's /v1/pipe/* handlers).
+//
+// car.db is one sqlpipe Master with one queue of changes, which every
+// exchange flushes. A second follower holding the token would take changes
+// the first never sees. So the feed serves one follower at a time, named by
+// FollowerHeader: while one is mid-request, or ended its last request less
+// than the lease ago, another is refused with 409 and a log line, never
+// served part of the stream. (A follower that misses changes would notice
+// and converge again; refusing keeps the two from taking turns at that.)
 type PipeHandler struct {
 	Store *Store
 	// Token is the bearer secret the replica presents. Empty disables the
 	// handler (404), so a deploy without the secret exposes nothing.
 	Token string
-	// Wait overrides pipeWait (tests).
-	Wait time.Duration
+	// Wait overrides pipeWait, and Lease pipeLease (tests).
+	Wait  time.Duration
+	Lease time.Duration
+
+	mu       sync.Mutex
+	holder   string
+	inflight int
+	idleAt   time.Time
+	refused  int
+	refusals RateLog
+}
+
+// admit takes the feed for follower, or says it is held by another.
+func (h *PipeHandler) admit(follower string) (release func(), ok bool) {
+	lease := h.Lease
+	if lease == 0 {
+		lease = pipeLease
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.holder != follower && (h.inflight > 0 || time.Since(h.idleAt) < lease) {
+		h.refused++
+		h.refusals.Printf("car pipe: refused a second follower while another holds the feed (%d refused so far)", h.refused)
+		return nil, false
+	}
+	h.holder = follower
+	h.inflight++
+	return func() {
+		h.mu.Lock()
+		h.inflight--
+		h.idleAt = time.Now()
+		h.mu.Unlock()
+	}, true
 }
 
 func (h *PipeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -55,6 +101,12 @@ func (h *PipeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
+	release, ok := h.admit(r.Header.Get(FollowerHeader))
+	if !ok {
+		http.Error(w, "another follower holds the car feed", http.StatusConflict)
+		return
+	}
+	defer release()
 	body, err := io.ReadAll(io.LimitReader(r.Body, pipeMaxBody+1))
 	if err != nil || len(body) > pipeMaxBody {
 		http.Error(w, "bad body", http.StatusBadRequest)

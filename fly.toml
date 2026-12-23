@@ -18,6 +18,14 @@ primary_region = "syd"
   auto_stop_machines = "off"
   min_machines_running = 1
 
+  # Explicit, and its own: the webhooks and the Mac's car pipe count here
+  # and nothing else does, so a flood of strangers on the telemetry port
+  # (below) cannot use up this service's allowance.
+  [services.concurrency]
+    type = "requests"
+    hard_limit = 100
+    soft_limit = 80
+
   [[services.ports]]
     port = 443
     handlers = ["tls", "http"]
@@ -42,6 +50,15 @@ primary_region = "syd"
   auto_start_machines = true
   auto_stop_machines = "off"
   min_machines_running = 1
+
+  # The port anyone can open a TCP connection to. Fly's proxy holds at most
+  # hard_limit open connections here, the same bound the process holds
+  # itself (internal/tesla maxPending, before any authentication), and
+  # counts them apart from the webhook service above. Two cars use two.
+  [services.concurrency]
+    type = "connections"
+    hard_limit = 64
+    soft_limit = 48
 
   [[services.ports]]
     port = 4443

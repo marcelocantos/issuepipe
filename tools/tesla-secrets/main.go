@@ -11,13 +11,17 @@
 //	    keychain, and writes only the CA certificate (public; it goes in the
 //	    car's fleet_telemetry_config) to -ca. The CA key is discarded:
 //	    rotating means a new CA and a new car config. Refuses to overwrite.
+//	    All or nothing: if any keychain write or the CA file fails, the
+//	    items this run made are removed again, so a failed run can simply
+//	    be repeated.
 //	tesla-secrets vins
 //	    Reads the allowed VINs (comma separated) from standard input into
 //	    the keychain.
 //	tesla-secrets stage -app issuepipe
 //	    Pipes TESLA_TELEMETRY_CERT, TESLA_TELEMETRY_KEY, TESLA_VINS and
 //	    JEVONS_CAR_TOKEN from the keychain into `fly secrets import --stage`
-//	    (applied by the next deploy). Nothing reaches a terminal.
+//	    (applied by the next deploy). Nothing reaches a terminal: fly's own
+//	    output is discarded and only its exit status is reported.
 //
 // Keychain items (service / account):
 //
@@ -44,6 +48,7 @@ import (
 	"math/big"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
@@ -85,6 +90,19 @@ type hosts []string
 func (h *hosts) String() string     { return strings.Join(*h, ",") }
 func (h *hosts) Set(v string) error { *h = append(*h, v); return nil }
 
+// vault is the keychain, as gen and vins use it.
+type vault interface {
+	store(service, account, secret string) error
+	load(service, account string) (string, error)
+	remove(service, account string) error
+}
+
+type keychain struct{}
+
+func (keychain) store(service, account, secret string) error  { return store(service, account, secret) }
+func (keychain) load(service, account string) (string, error) { return load(service, account) }
+func (keychain) remove(service, account string) error         { return remove(service, account) }
+
 func gen(args []string) error {
 	fs := flag.NewFlagSet("gen", flag.ExitOnError)
 	var names hosts
@@ -94,8 +112,19 @@ func gen(args []string) error {
 	if len(names) == 0 || *caPath == "" {
 		return errors.New("gen needs -host and -ca")
 	}
-	for _, item := range [][2]string{{issuepipeService, "telemetry-key"}, {issuepipeService, "telemetry-cert"}, {jevonsService, "car-pipe"}} {
-		if _, err := load(item[0], item[1]); err == nil {
+	return generate(keychain{}, names, *caPath)
+}
+
+// genItems are the keychain items gen makes.
+var genItems = [][2]string{{issuepipeService, "telemetry-key"}, {issuepipeService, "telemetry-cert"}, {jevonsService, "car-pipe"}}
+
+// generate makes the secrets and stores them in v, all or none. The CA
+// certificate is written beside caPath first and moved into place last, so
+// no failure leaves a CA file whose secrets are not in the keychain, or
+// secrets without their CA file.
+func generate(v vault, names []string, caPath string) error {
+	for _, item := range genItems {
+		if _, err := v.load(item[0], item[1]); err == nil {
 			return fmt.Errorf("%s / %s already exists; delete it first to rotate", item[0], item[1])
 		}
 	}
@@ -105,8 +134,16 @@ func gen(args []string) error {
 		return err
 	}
 	now := time.Now()
+	caSerial, err := serial()
+	if err != nil {
+		return err
+	}
+	leafSerial, err := serial()
+	if err != nil {
+		return err
+	}
 	caTmpl := &x509.Certificate{
-		SerialNumber:          serial(),
+		SerialNumber:          caSerial,
 		Subject:               pkix.Name{CommonName: "issuepipe telemetry CA"},
 		NotBefore:             now.Add(-time.Hour),
 		NotAfter:              now.AddDate(10, 0, 0),
@@ -126,7 +163,7 @@ func gen(args []string) error {
 		return err
 	}
 	leafTmpl := &x509.Certificate{
-		SerialNumber: serial(),
+		SerialNumber: leafSerial,
 		Subject:      pkix.Name{CommonName: names[0]},
 		DNSNames:     names,
 		NotBefore:    now.Add(-time.Hour),
@@ -151,20 +188,52 @@ func gen(args []string) error {
 	if _, err := rand.Read(tok); err != nil {
 		return err
 	}
-	if err := store(issuepipeService, "telemetry-key", base64.StdEncoding.EncodeToString(keyPEM)); err != nil {
+	// The CA file goes down first, as a temporary file in its own folder.
+	tmp, err := os.CreateTemp(filepath.Dir(caPath), ".ca-")
+	if err != nil {
 		return err
 	}
-	if err := store(issuepipeService, "telemetry-cert", base64.StdEncoding.EncodeToString(chain)); err != nil {
+	defer os.Remove(tmp.Name())
+	if _, err := tmp.Write(caPEM); err != nil {
+		_ = tmp.Close()
 		return err
 	}
-	if err := store(jevonsService, "car-pipe", hex.EncodeToString(tok)); err != nil {
+	if err := tmp.Chmod(0o644); err != nil {
+		_ = tmp.Close()
 		return err
 	}
-	if err := os.WriteFile(*caPath, caPEM, 0o644); err != nil {
+	if err := tmp.Close(); err != nil {
 		return err
+	}
+	values := []string{
+		base64.StdEncoding.EncodeToString(keyPEM),
+		base64.StdEncoding.EncodeToString(chain),
+		hex.EncodeToString(tok),
+	}
+	// rollback removes what this run tried to store, the item that failed
+	// included (a write that did not read back is still there), and
+	// reports any that are still in the keychain afterwards.
+	var tried [][2]string
+	rollback := func(cause error) error {
+		for _, item := range tried {
+			_ = v.remove(item[0], item[1])
+			if _, err := v.load(item[0], item[1]); err == nil {
+				cause = fmt.Errorf("%w (and %s / %s could not be removed: delete it by hand)", cause, item[0], item[1])
+			}
+		}
+		return cause
+	}
+	for i, item := range genItems {
+		tried = append(tried, item)
+		if err := v.store(item[0], item[1], values[i]); err != nil {
+			return rollback(err)
+		}
+	}
+	if err := os.Rename(tmp.Name(), caPath); err != nil {
+		return rollback(err)
 	}
 	fmt.Fprintf(os.Stderr, "stored the telemetry key, certificate (%s) and car pipe token; CA certificate in %s\n",
-		strings.Join(names, ", "), *caPath)
+		strings.Join(names, ", "), caPath)
 	return nil
 }
 
@@ -216,16 +285,32 @@ func stage(args []string) error {
 		}
 		fmt.Fprintf(&lines, "%s=%s\n", s.name, v)
 	}
-	cmd := exec.Command("fly", "secrets", "import", "--stage", "-a", *app)
-	cmd.Stdin = &lines
-	cmd.Stdout = io.Discard // fly echoes nothing secret, but keep it quiet
-	cmd.Stderr = os.Stderr
-	return cmd.Run()
+	return runFly(flyBinary, *app, &lines)
 }
 
-func serial() *big.Int {
-	n, _ := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 127))
-	return n
+// flyBinary is the fly command (a variable so a test can stand in).
+var flyBinary = "fly"
+
+// runFly pipes the secrets to `fly secrets import --stage`. Fly's output
+// is discarded, both streams: an error from it can quote what it was given,
+// and these are secrets. Only the exit status is reported.
+func runFly(bin, app string, secrets io.Reader) error {
+	cmd := exec.Command(bin, "secrets", "import", "--stage", "-a", app)
+	cmd.Stdin = secrets
+	cmd.Stdout = io.Discard
+	cmd.Stderr = io.Discard
+	if err := cmd.Run(); err != nil {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) {
+			return fmt.Errorf("fly secrets import failed (exit status %d); its output is not shown because it can quote the secrets", exit.ExitCode())
+		}
+		return errors.New("could not run fly")
+	}
+	return nil
+}
+
+func serial() (*big.Int, error) {
+	return rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 127))
 }
 
 // store writes through `security -i` so the secret is on standard input,
@@ -254,4 +339,11 @@ func load(service, account string) (string, error) {
 		return "", fmt.Errorf("no keychain item %s / %s", service, account)
 	}
 	return strings.TrimSpace(string(out)), nil
+}
+
+func remove(service, account string) error {
+	if err := exec.Command(security, "delete-generic-password", "-s", service, "-a", account).Run(); err != nil {
+		return fmt.Errorf("could not remove keychain item %s / %s", service, account)
+	}
+	return nil
 }
