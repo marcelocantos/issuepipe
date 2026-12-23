@@ -12,7 +12,9 @@ import (
 // maxPerAddr bounds the open connections from one client address, once
 // Fly's proxy tells us the address (PROXY protocol). Two cars behind one
 // carrier NAT, three sockets each, fit; a flood from one address does not
-// crowd them out of the 64 places on the port.
+// crowd them out of the 64 places on the port. An IPv6 client is one
+// address per /64: a single host owns a whole /64, so keying on the full
+// address would give it as many addresses as it likes.
 const maxPerAddr = 6
 
 var errTooManyFromAddr = errors.New("too many connections from one address")
@@ -37,6 +39,24 @@ func (l *perAddr) Accept() (net.Conn, error) {
 		return nil, err
 	}
 	return &addrConn{Conn: c, l: l}, nil
+}
+
+// addrKey is what a client address is counted under: the host without its
+// port, an IPv4-mapped IPv6 address as IPv4, and any other IPv6 address as
+// its /64.
+func addrKey(remote string) string {
+	host := remote
+	if h, _, err := net.SplitHostPort(remote); err == nil {
+		host = h
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return host
+	}
+	if v4 := ip.To4(); v4 != nil {
+		return v4.String()
+	}
+	return ip.Mask(net.CIDRMask(64, 128)).String() + "/64"
 }
 
 func (l *perAddr) admit(addr string) bool {
@@ -74,10 +94,7 @@ type addrConn struct {
 
 func (c *addrConn) Read(b []byte) (int, error) {
 	c.once.Do(func() {
-		host := c.Conn.RemoteAddr().String() // reads the PROXY header
-		if h, _, err := net.SplitHostPort(host); err == nil {
-			host = h
-		}
+		host := addrKey(c.Conn.RemoteAddr().String()) // reads the PROXY header
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		switch {

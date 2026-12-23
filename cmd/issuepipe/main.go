@@ -147,7 +147,7 @@ func startTelemetry(ctx context.Context, addr, certPEM, keyPEM string, allowed [
 		return fmt.Errorf("listen: %w", err)
 	}
 	t := &tesla.Telemetry{Store: cars, VINs: vins, ClientCAs: cas, Certificate: cert, ProxyProtocol: proxyProto}
-	log.Printf("tesla telemetry listening on %s (%d cars allowed)", addr, len(vins))
+	log.Printf("tesla telemetry listening on %s (%d cars allowed; %s)", addr, len(vins), t.Mode())
 	go func() {
 		if err := t.Serve(ctx, ln); err != nil {
 			log.Printf("TESLA DISABLED (webhooks unaffected): telemetry listener stopped: %v", err)

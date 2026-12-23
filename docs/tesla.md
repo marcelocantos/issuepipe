@@ -40,9 +40,16 @@ car's certificate is checked is bounded:
   a NAT would otherwise lock the car out until it timed out.
 - Fly's `proxy_proto` handler (v2) puts the client's address in front of
   the TLS bytes (`TESLA_TELEMETRY_PROXY_PROTO=v2`, set in `fly.toml` with
-  the handler; the two must match). One address holds at most **6**
-  connections; beyond that a connection is closed as soon as its header is
-  read, freeing its place. A connection with no header is not served.
+  the handler; the two must match). The startup log line says which mode
+  is on. Every connection must open with a **v2** header (none, or a v1
+  text header, is closed unread), and a header is believed only from a
+  private, loopback or link-local peer (Fly's proxy reaches the machine
+  over its private network); a connection from anywhere else is dropped at
+  accept and counted in a log line. It does not tell Fly's proxy from
+  another app on the same private network. One client address holds at
+  most **6** connections (an IPv6 client is one address per /64, since a
+  host owns the whole /64); beyond that a connection is closed as soon as
+  its header is read, freeing its place.
 - Log lines a stranger can make (handshake failures, a car not on the
   allowlist) are held to 5 a minute each, with a count of the rest. The
   refusal log gives a running count, never a VIN.

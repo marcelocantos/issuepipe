@@ -92,6 +92,14 @@ type Telemetry struct {
 	// true address, so one address can be held to maxPerAddr connections.
 	// Without it every connection seems to come from the proxy.
 	ProxyProtocol bool
+	// ProxyPeers are the addresses (CIDR ranges, or single IPs) a PROXY
+	// header is believed from; a connection from anywhere else is dropped
+	// at accept. Empty means private, loopback and link-local space
+	// (defaultProxyPeers): Fly's proxy reaches the machine over its private
+	// network, and a machine with no public address is reachable from the
+	// internet only through that proxy. It does not tell Fly's proxy from
+	// another app on the same private network.
+	ProxyPeers []string
 
 	mu     sync.Mutex
 	open   int
@@ -99,13 +107,82 @@ type Telemetry struct {
 	// sockets are each car's admitted sockets, oldest first, the ones a
 	// newer connection may evict. An evicted one counts in open and perVIN
 	// until its handler returns.
-	sockets map[string][]*socket
-	refused atomic.Int64
+	sockets      map[string][]*socket
+	refused      atomic.Int64
+	notPeerCount atomic.Int64
 	// refusals and handshakes are the public port's log lines, each kind
 	// held to a few a minute: anyone on the internet can make them.
 	refusals   RateLog
 	handshakes RateLog
 	byAddr     RateLog
+	// notPeer is the line for a connection dropped for coming from outside
+	// ProxyPeers: if Fly's proxy ever connects from somewhere unexpected,
+	// the cars go quiet, and this is the line that says why.
+	notPeer RateLog
+}
+
+// defaultProxyPeers are where a PROXY header is trusted from by default.
+var defaultProxyPeers = []string{
+	"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7", // private
+	"127.0.0.0/8", "::1/128", // loopback
+	"169.254.0.0/16", "fe80::/10", // link-local
+}
+
+// proxyPolicy is the PROXY protocol policy: every connection must open with
+// a header (REQUIRE, pinned here rather than left to the library's default),
+// and only a peer in ProxyPeers may send one at all. Others are dropped at
+// accept, before they cost a place, and counted in a log line.
+func (t *Telemetry) proxyPolicy() (proxyproto.ConnPolicyFunc, error) {
+	ranges := t.ProxyPeers
+	if len(ranges) == 0 {
+		ranges = defaultProxyPeers
+	}
+	var nets []*net.IPNet
+	for _, r := range ranges {
+		if ip := net.ParseIP(r); ip != nil { // a single address
+			bits := 128
+			if ip.To4() != nil {
+				bits = 32
+			}
+			r = fmt.Sprintf("%s/%d", ip, bits)
+		}
+		_, n, err := net.ParseCIDR(r)
+		if err != nil {
+			return nil, fmt.Errorf("proxy peer %q: %w", r, err)
+		}
+		nets = append(nets, n)
+	}
+	return func(o proxyproto.ConnPolicyOptions) (proxyproto.Policy, error) {
+		host, _, err := net.SplitHostPort(o.Upstream.String())
+		ip := net.ParseIP(host)
+		if err != nil || ip == nil {
+			return proxyproto.REJECT, fmt.Errorf("%w: unreadable peer address", proxyproto.ErrInvalidUpstream)
+		}
+		for _, n := range nets {
+			if n.Contains(ip) {
+				return proxyproto.REQUIRE, nil
+			}
+		}
+		t.notPeer.Printf("telemetry: dropped a connection from outside the PROXY peers (%d so far)", t.notPeerCount.Add(1))
+		return proxyproto.REJECT, fmt.Errorf("%w: not a PROXY peer", proxyproto.ErrInvalidUpstream)
+	}, nil
+}
+
+// proxyV2Only refuses a v1 (text) header: Fly sends v2, and the config says
+// v2.
+func proxyV2Only(h *proxyproto.Header) error {
+	if h.Version != 2 {
+		return fmt.Errorf("PROXY header version %d, want 2", h.Version)
+	}
+	return nil
+}
+
+// Mode names how the listener treats client addresses, for the startup log.
+func (t *Telemetry) Mode() string {
+	if !t.ProxyProtocol {
+		return "PROXY protocol OFF: every connection seems to come from Fly's proxy, so the per-address bound is inactive (a fly.toml proxy_proto handler would then make every handshake fail)"
+	}
+	return fmt.Sprintf("PROXY protocol v2 REQUIRED from private peers only; at most %d connections per client address (IPv6 per /64)", maxPerAddr)
 }
 
 // TLSConfig is the server side of the car's mutual TLS.
@@ -131,8 +208,12 @@ func (t *Telemetry) Serve(ctx context.Context, ln net.Listener) error {
 	// Under the TLS layer, so a connection holds its place from accept to
 	// close, authenticated or not.
 	if t.ProxyProtocol {
+		policy, err := t.proxyPolicy()
+		if err != nil {
+			return err
+		}
 		ln = &perAddr{
-			Listener: &proxyproto.Listener{Listener: ln, ReadHeaderTimeout: hs},
+			Listener: &proxyproto.Listener{Listener: ln, ConnPolicy: policy, ValidateHeader: proxyV2Only, ReadHeaderTimeout: hs},
 			max:      maxPerAddr,
 			refused:  &t.byAddr,
 		}

@@ -695,3 +695,139 @@ func TestProxyProtocolBoundsEachAddress(t *testing.T) {
 		t.Fatal("a connection with no PROXY header was served")
 	}
 }
+
+// proxyHeader is a PROXY protocol header claiming src as the client.
+func proxyHeader(t *testing.T, version byte, src string) []byte {
+	t.Helper()
+	ip := net.ParseIP(src)
+	dst := net.ParseIP("2001:db8::ffff")
+	if ip.To4() != nil {
+		dst = net.ParseIP("10.0.0.1")
+	}
+	h := proxyproto.HeaderProxyFromAddrs(version, &net.TCPAddr{IP: ip, Port: 40000}, &net.TCPAddr{IP: dst, Port: 4443})
+	b, err := h.Format()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// closedSoon says whether the server closed c within a short wait of
+// receiving what was written (a held-open connection times out instead).
+func closedSoon(t *testing.T, addr string, write []byte) bool {
+	t.Helper()
+	c, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if len(write) > 0 {
+		_, _ = c.Write(write)
+	}
+	_ = c.SetReadDeadline(time.Now().Add(400 * time.Millisecond))
+	_, err = c.Read(make([]byte, 1))
+	var ne net.Error
+	return !(errors.As(err, &ne) && ne.Timeout())
+}
+
+// With the PROXY protocol on, a connection that does not open with a header
+// is never served: it is not left to be read as TLS, whatever it sends.
+func TestNoProxyHeaderIsRefused(t *testing.T) {
+	r := newRigWith(t, func(tel *tesla.Telemetry) {
+		tel.ProxyProtocol = true
+		tel.HandshakeTimeout = 5 * time.Second
+	}, testVIN)
+	// The start of a TLS ClientHello, as a car or scanner would send it.
+	if !closedSoon(t, r.addr, []byte{0x16, 0x03, 0x01, 0x00, 0x05, 0x01, 0x00, 0x00, 0x01, 0x00, 'x', 'x', 'x', 'x', 'x', 'x', 'x', 'x', 'x', 'x', 'x', 'x', 'x', 'x', 'x', 'x', 'x', 'x'}) {
+		t.Error("a connection with no PROXY header was kept")
+	}
+	if !closedSoon(t, r.addr, []byte("GET / HTTP/1.0\r\n\r\n")) {
+		t.Error("plain HTTP with no PROXY header was kept")
+	}
+}
+
+// Only a v2 header is accepted: the config says v2, and the text form is
+// the easier one to hand-write.
+func TestProxyV1HeaderIsRefused(t *testing.T) {
+	r := newRigWith(t, func(tel *tesla.Telemetry) { tel.ProxyProtocol = true }, testVIN)
+	if !closedSoon(t, r.addr, []byte("PROXY TCP4 203.0.113.5 10.0.0.1 40000 4443\r\n")) {
+		t.Error("a v1 PROXY header was accepted")
+	}
+	// And a v2 header from the same peer is kept (held open, waiting for TLS).
+	if closedSoon(t, r.addr, proxyHeader(t, 2, "203.0.113.5")) {
+		t.Error("a v2 PROXY header was refused")
+	}
+}
+
+// A PROXY header is believed only from the peers named: anyone else who
+// can reach the port, claiming any address, is dropped.
+func TestProxyHeaderFromAStrangerIsDropped(t *testing.T) {
+	// The test client connects from loopback, which is not in this list.
+	r := newRigWith(t, func(tel *tesla.Telemetry) {
+		tel.ProxyProtocol = true
+		tel.ProxyPeers = []string{"203.0.113.0/24", "2001:db8::/32", "198.51.100.9"}
+	}, testVIN)
+	if !closedSoon(t, r.addr, proxyHeader(t, 2, "198.51.100.77")) {
+		t.Error("a PROXY header from a peer outside the list was believed")
+	}
+	if !closedSoon(t, r.addr, nil) {
+		t.Error("a headerless connection from a peer outside the list was kept")
+	}
+}
+
+func TestProxyPeersMustParse(t *testing.T) {
+	tel := &tesla.Telemetry{ProxyProtocol: true, ProxyPeers: []string{"not-an-address"}}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	if err := tel.Serve(context.Background(), ln); err == nil {
+		t.Error("a bad ProxyPeers entry was accepted")
+	}
+}
+
+// One IPv6 host owns a /64, so the bound is per /64: addresses within it
+// share one allowance, and a different /64 has its own.
+func TestIPv6IsBoundPerSlash64(t *testing.T) {
+	r := newRigWith(t, func(tel *tesla.Telemetry) {
+		tel.ProxyProtocol = true
+		tel.HandshakeTimeout = 5 * time.Second
+	}, testVIN)
+	open := func(src string) bool {
+		c, err := net.Dial("tcp", r.addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { c.Close() })
+		if _, err := c.Write(proxyHeader(t, 2, src)); err != nil {
+			t.Fatal(err)
+		}
+		_ = c.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+		_, err = c.Read(make([]byte, 1))
+		var ne net.Error
+		return !(errors.As(err, &ne) && ne.Timeout()) // true: closed
+	}
+	for i := range 6 {
+		if open(fmt.Sprintf("2001:db8:1:2::%x", i+1)) { // six addresses, one /64
+			t.Fatalf("connection %d in one /64 was closed under the bound", i+1)
+		}
+	}
+	if !open("2001:db8:1:2:aaaa::1") {
+		t.Error("a seventh connection in one /64, from a new address, was kept")
+	}
+	if open("2001:db8:1:3::1") {
+		t.Error("a different /64 was shut out")
+	}
+	if open("203.0.113.9") {
+		t.Error("an IPv4 address was shut out by the IPv6 bound")
+	}
+}
+
+func TestModeNamesTheProxyProtocolState(t *testing.T) {
+	on := (&tesla.Telemetry{ProxyProtocol: true}).Mode()
+	off := (&tesla.Telemetry{}).Mode()
+	if !strings.Contains(on, "REQUIRED") || !strings.Contains(off, "OFF") {
+		t.Errorf("modes %q / %q do not say what they are", on, off)
+	}
+}
