@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/marcelocantos/issuepipe/internal/readlimit"
 	"github.com/marcelocantos/issuepipe/internal/tesla"
 	"github.com/marcelocantos/sqlpipe/go/sqlpipe"
 	proxyproto "github.com/pires/go-proxyproto"
@@ -887,5 +888,46 @@ func TestModeNamesTheProxyProtocolState(t *testing.T) {
 	off := (&tesla.Telemetry{}).Mode()
 	if !strings.Contains(on, "REQUIRED") || !strings.Contains(off, "OFF") {
 		t.Errorf("modes %q / %q do not say what they are", on, off)
+	}
+}
+
+// The server wraps every route in a short read deadline; the real car pipe's
+// long poll must still answer once its wait is over. Measured on go1.27.4: a
+// request that carries a body survives a leftover deadline, but one without
+// a body (a zero-length POST) is cancelled by it, so the pipe clears the
+// deadline after reading the batch. Both shapes are checked.
+func TestCarPipeLongPollSurvivesTheServerReadDeadline(t *testing.T) {
+	store, err := tesla.OpenStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	wait := 2500 * time.Millisecond
+	pipe := &tesla.PipeHandler{Store: store, Token: token, Wait: wait}
+	srv := httptest.NewServer(readlimit.Wrap(pipe, 500*time.Millisecond))
+	defer srv.Close()
+
+	for name, body := range map[string][]byte{
+		"empty batch (4-byte count)": binary.LittleEndian.AppendUint32(nil, 0),
+		"no body":                    nil,
+	} {
+		t.Run(name, func(t *testing.T) {
+			// Nothing to say either way, so the pipe holds the request open.
+			req, _ := http.NewRequest(http.MethodPost, srv.URL, bytes.NewReader(body))
+			req.Header.Set("Authorization", "Bearer "+token)
+			start := time.Now()
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatalf("long poll broken by the read deadline: %v", err)
+			}
+			defer resp.Body.Close()
+			raw, _ := io.ReadAll(resp.Body)
+			if resp.StatusCode != 200 || len(raw) != 4 {
+				t.Fatalf("status %d, %d bytes", resp.StatusCode, len(raw))
+			}
+			if since := time.Since(start); since < wait-200*time.Millisecond {
+				t.Fatalf("answered after %v, before the %v wait", since, wait)
+			}
+		})
 	}
 }

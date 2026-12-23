@@ -14,6 +14,7 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -77,6 +78,10 @@ type Delivery struct {
 	ExpireAt time.Time `firestore:"expire_at"`
 }
 
+// ErrBodyTooLarge marks a stored delivery whose payload is larger than
+// MaxRequestBody once uncompressed; it is never truncated silently.
+var ErrBodyTooLarge = errors.New("payload larger than the 8 MiB limit")
+
 // Body returns the uncompressed payload.
 func (d Delivery) Body() ([]byte, error) {
 	zr, err := gzip.NewReader(bytes.NewReader(d.BodyGzip))
@@ -87,6 +92,9 @@ func (d Delivery) Body() ([]byte, error) {
 	body, err := io.ReadAll(io.LimitReader(zr, MaxRequestBody+1))
 	if err != nil {
 		return nil, fmt.Errorf("delivery %s: %w", d.DeliveryID, err)
+	}
+	if len(body) > MaxRequestBody {
+		return nil, fmt.Errorf("delivery %s: %w", d.DeliveryID, ErrBodyTooLarge)
 	}
 	return body, nil
 }

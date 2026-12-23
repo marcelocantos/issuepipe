@@ -5,10 +5,12 @@ package relay
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -228,3 +230,16 @@ func TestIngestRefusesMalformedSignatureWithoutReadingBody(t *testing.T) {
 type panicReader struct{}
 
 func (*panicReader) Read([]byte) (int, error) { panic("body read before signature shape was checked") }
+
+// A stored payload that expands past MaxRequestBody is an error, never a
+// silently shortened body.
+func TestDeliveryBodyTooLargeIsAnError(t *testing.T) {
+	var buf bytes.Buffer
+	zw := gzip.NewWriter(&buf)
+	_, _ = zw.Write(bytes.Repeat([]byte("x"), MaxRequestBody+1))
+	_ = zw.Close()
+	_, err := Delivery{DeliveryID: "d1", BodyGzip: buf.Bytes()}.Body()
+	if !errors.Is(err, ErrBodyTooLarge) {
+		t.Fatalf("err=%v, want ErrBodyTooLarge", err)
+	}
+}

@@ -32,11 +32,9 @@ primary_region = "syd"
     port = 443
     handlers = ["tls", "http"]
 
-  [[services.ports]]
-    port = 80
-    handlers = ["http"]
-    # Bearer tokens must never cross port 80 in clear text: redirect.
-    force_https = true
+  # No port 80: a bearer token must never cross it in clear text, and a
+  # redirect would make a Go client resend its Authorization header there.
+  # A client that tries http:// simply fails to connect.
 
   [[services.http_checks]]
     interval = "15s"

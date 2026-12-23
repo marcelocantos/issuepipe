@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/marcelocantos/issuepipe/internal/readlimit"
 	"github.com/marcelocantos/sqlpipe/go/sqlpipe"
 )
 
@@ -117,6 +118,9 @@ func (h *PipeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad batch", http.StatusBadRequest)
 		return
 	}
+	// The request is read: lift the server's read deadline, or it cancels
+	// the long poll below (measured on go1.27.4).
+	readlimit.Clear(w)
 	wait := h.Wait
 	if wait == 0 {
 		wait = pipeWait

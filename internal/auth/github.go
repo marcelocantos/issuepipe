@@ -33,7 +33,7 @@ type User struct {
 type GitHub struct {
 	// BaseURL defaults to https://api.github.com.
 	BaseURL string
-	// HTTP is optional; defaults to http.DefaultClient.
+	// HTTP is optional; defaults to a client with a 10 s timeout.
 	HTTP *http.Client
 	// TTL for cached repo-access sets (default 60s).
 	TTL time.Duration
@@ -45,9 +45,16 @@ type GitHub struct {
 	reads map[readKey]readEntry
 	// sem bounds concurrent calls to GitHub made for uncached lookups, so a
 	// flood of well-formed fake tokens cannot turn into a flood of GitHub
-	// requests (and a rate-limit on the Master's own address).
-	semOnce sync.Once
-	sem     chan struct{}
+	// requests (and a rate-limit on the Master's own address). knownSem is
+	// a second set of slots only tokens with a remembered success may use,
+	// so strangers filling sem cannot keep the owner's token on 503.
+	semOnce  sync.Once
+	sem      chan struct{}
+	knownSem chan struct{}
+	// failStart and failCount count GitHub 401s in the current
+	// failureWindow, so unknown-token lookups are bounded over time too.
+	failStart time.Time
+	failCount int
 }
 
 // Limits on the lookup path. A stranger can send any number of bearer
@@ -59,6 +66,18 @@ const (
 	// maxCacheEntries bounds each cache; past it, expired entries are
 	// dropped and, if that is not enough, the cache is cleared.
 	maxCacheEntries = 10000
+	// maxReservedLookups are the slots only known tokens may use.
+	maxReservedLookups = 4
+	// staleGrace is how long past its TTL a remembered success may still be
+	// served when no lookup slot is free or GitHub is failing.
+	staleGrace = 5 * time.Minute
+	// failureWindow and maxFailuresPerWindow bound how many GitHub 401s
+	// unknown tokens may cause per window; past it, unknown tokens get
+	// ErrBusy without a call to GitHub.
+	failureWindow        = time.Minute
+	maxFailuresPerWindow = 30
+	// httpTimeout bounds each call to GitHub when no client is given.
+	httpTimeout = 10 * time.Second
 	// failureTTL is how long a rejected token is remembered. GitHub's own
 	// 401 is not going to change for a token in a minute.
 	failureTTL = 60 * time.Second
@@ -79,8 +98,8 @@ var errUnauthorized = errors.New("github 401: invalid token")
 // to GitHub is made for it.
 var ErrBadToken = errors.New("malformed token")
 
-// ErrBusy means too many uncached lookups are in flight; the caller should
-// retry shortly.
+// ErrBusy means too many uncached lookups are in flight, or unknown tokens
+// have been failing too often; the caller should retry shortly.
 var ErrBusy = errors.New("too many concurrent GitHub lookups")
 
 type cacheEntry struct {
@@ -88,6 +107,9 @@ type cacheEntry struct {
 	repoIDs map[int64]struct{}
 	err     error // set for a remembered failure
 	until   time.Time
+	// staleUntil is how long a success may still be served when a fresh
+	// lookup is not possible. Zero for a failure.
+	staleUntil time.Time
 }
 
 type readKey struct {
@@ -96,8 +118,10 @@ type readKey struct {
 }
 
 type readEntry struct {
-	ok    bool
-	until time.Time
+	ok         bool
+	err        error // a remembered transient failure
+	until      time.Time
+	staleUntil time.Time // as cacheEntry.staleUntil; zero unless ok
 }
 
 // tokenKey is the cache key for token: its SHA-256, so the raw token is
@@ -123,14 +147,43 @@ func ValidTokenShape(token string) bool {
 	return true
 }
 
-func (g *GitHub) acquire() (release func(), err error) {
-	g.semOnce.Do(func() { g.sem = make(chan struct{}, maxConcurrentLookups) })
+// acquire takes a lookup slot without waiting. A known token (one with a
+// remembered success) may use the reserved slots as well as the shared ones.
+func (g *GitHub) acquire(known bool) (release func(), err error) {
+	g.semOnce.Do(func() {
+		g.sem = make(chan struct{}, maxConcurrentLookups)
+		g.knownSem = make(chan struct{}, maxReservedLookups)
+	})
+	if known {
+		select {
+		case g.knownSem <- struct{}{}:
+			return func() { <-g.knownSem }, nil
+		default:
+		}
+	}
 	select {
 	case g.sem <- struct{}{}:
 		return func() { <-g.sem }, nil
 	default:
 		return nil, ErrBusy
 	}
+}
+
+// failureBudgetLocked reports whether unknown tokens may still cause a
+// GitHub call in this window. Caller holds g.mu.
+func (g *GitHub) failureBudgetLocked(now time.Time) bool {
+	if now.Sub(g.failStart) >= failureWindow {
+		g.failStart, g.failCount = now, 0
+	}
+	return g.failCount < maxFailuresPerWindow
+}
+
+// noteFailure counts a GitHub 401 against the window.
+func (g *GitHub) noteFailure() {
+	g.mu.Lock()
+	g.failureBudgetLocked(time.Now())
+	g.failCount++
+	g.mu.Unlock()
 }
 
 func (g *GitHub) base() string {
@@ -144,8 +197,12 @@ func (g *GitHub) client() *http.Client {
 	if g.HTTP != nil {
 		return g.HTTP
 	}
-	return http.DefaultClient
+	return defaultHTTP
 }
+
+// defaultHTTP has a timeout, unlike http.DefaultClient: a GitHub call that
+// hangs would hold a lookup slot for ever.
+var defaultHTTP = &http.Client{Timeout: httpTimeout}
 
 func (g *GitHub) ttl() time.Duration {
 	if g.TTL > 0 {
@@ -166,54 +223,80 @@ func (g *GitHub) Resolve(ctx context.Context, token string) (User, map[int64]str
 		return User{}, nil, ErrBadToken
 	}
 	key := tokenKey(token)
+	now := time.Now()
 	g.mu.Lock()
 	if g.cache == nil {
 		g.cache = make(map[string]cacheEntry)
 	}
-	if e, ok := g.cache[key]; ok && time.Now().Before(e.until) {
-		if e.err != nil {
-			g.mu.Unlock()
-			return User{}, nil, e.err
-		}
-		// copy map
-		ids := make(map[int64]struct{}, len(e.repoIDs))
-		for id := range e.repoIDs {
-			ids[id] = struct{}{}
-		}
-		user := e.user
+	prev, have := g.cache[key]
+	if have && now.Before(prev.until) {
 		g.mu.Unlock()
-		return user, ids, nil
+		return prev.result()
+	}
+	known := have && prev.err == nil && now.Before(prev.staleUntil)
+	if !known && !g.failureBudgetLocked(now) {
+		g.mu.Unlock()
+		return User{}, nil, ErrBusy
 	}
 	g.mu.Unlock()
 
-	release, err := g.acquire()
+	release, err := g.acquire(known)
 	if err != nil {
+		if known {
+			// No slot: the token was good moments ago, so say so rather
+			// than lock its owner out behind strangers' lookups.
+			return prev.result()
+		}
 		return User{}, nil, err
 	}
 	defer release()
 
 	user, ids, err := g.lookup(ctx, token)
 	if err != nil {
+		if errors.Is(err, errUnauthorized) {
+			g.noteFailure()
+		}
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		g.pruneLocked()
+		if known && !errors.Is(err, errUnauthorized) {
+			// GitHub failing, not rejecting: keep serving the remembered
+			// success, and ask again in a few seconds.
+			prev.until = time.Now().Add(transientTTL)
+			g.cache[key] = prev
+			return prev.result()
+		}
 		ttl := transientTTL
 		if errors.Is(err, errUnauthorized) {
 			ttl = failureTTL
 		}
-		g.mu.Lock()
-		g.pruneLocked()
 		g.cache[key] = cacheEntry{err: err, until: time.Now().Add(ttl)}
-		g.mu.Unlock()
 		return User{}, nil, err
 	}
 
+	now = time.Now()
 	g.mu.Lock()
 	g.pruneLocked()
 	g.cache[key] = cacheEntry{
-		user:    user,
-		repoIDs: ids,
-		until:   time.Now().Add(g.ttl()),
+		user:       user,
+		repoIDs:    ids,
+		until:      now.Add(g.ttl()),
+		staleUntil: now.Add(g.ttl() + staleGrace),
 	}
 	g.mu.Unlock()
 	return user, ids, nil
+}
+
+// result is the entry's answer, with its own copy of the repository set.
+func (e cacheEntry) result() (User, map[int64]struct{}, error) {
+	if e.err != nil {
+		return User{}, nil, e.err
+	}
+	ids := make(map[int64]struct{}, len(e.repoIDs))
+	for id := range e.repoIDs {
+		ids[id] = struct{}{}
+	}
+	return e.user, ids, nil
 }
 
 func (g *GitHub) lookup(ctx context.Context, token string) (User, map[int64]struct{}, error) {
@@ -233,7 +316,7 @@ func (g *GitHub) pruneLocked() {
 	now := time.Now()
 	if len(g.cache) >= maxCacheEntries {
 		for k, e := range g.cache {
-			if !now.Before(e.until) {
+			if !now.Before(e.until) && !now.Before(e.staleUntil) {
 				delete(g.cache, k)
 			}
 		}
@@ -246,7 +329,7 @@ func (g *GitHub) pruneLocked() {
 	}
 	if len(g.reads) >= maxCacheEntries {
 		for k, e := range g.reads {
-			if !now.Before(e.until) {
+			if !now.Before(e.until) && !now.Before(e.staleUntil) {
 				delete(g.reads, k)
 			}
 		}
@@ -265,19 +348,28 @@ func (g *GitHub) CanReadIssues(ctx context.Context, token string, repoID int64) 
 	if !ValidTokenShape(token) {
 		return false, ErrBadToken
 	}
-	key := readKey{token: tokenKey(token), repo: repoID}
+	tk := tokenKey(token)
+	key := readKey{token: tk, repo: repoID}
+	now := time.Now()
 	g.mu.Lock()
 	if g.reads == nil {
 		g.reads = make(map[readKey]readEntry)
 	}
-	if e, ok := g.reads[key]; ok && time.Now().Before(e.until) {
+	prev, have := g.reads[key]
+	if have && now.Before(prev.until) {
 		g.mu.Unlock()
-		return e.ok, nil
+		return prev.ok, prev.err
 	}
+	// A token Resolve accepted is known, whatever this repository's answer.
+	id, haveID := g.cache[tk]
+	known := haveID && id.err == nil && now.Before(id.staleUntil)
 	g.mu.Unlock()
 
-	release, err := g.acquire()
+	release, err := g.acquire(known)
 	if err != nil {
+		if have && prev.err == nil && now.Before(prev.staleUntil) {
+			return prev.ok, nil
+		}
 		return false, err
 	}
 	defer release()
@@ -290,7 +382,7 @@ func (g *GitHub) CanReadIssues(ctx context.Context, token string, repoID int64) 
 	g.setHeaders(req, token)
 	resp, err := g.client().Do(req)
 	if err != nil {
-		return false, err
+		return g.readFailed(key, prev, have, err)
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
 	_ = resp.Body.Close()
@@ -298,17 +390,49 @@ func (g *GitHub) CanReadIssues(ctx context.Context, token string, repoID int64) 
 	switch {
 	case resp.StatusCode == http.StatusOK:
 		ok = true
+	case resp.StatusCode == http.StatusTooManyRequests, resp.StatusCode == http.StatusForbidden && throttled(resp):
+		// Rate limiting or abuse throttling says nothing about access.
+		return g.readFailed(key, prev, have, fmt.Errorf("github /repositories/%d/issues throttled (status %d)", repoID, resp.StatusCode))
 	case resp.StatusCode == http.StatusUnauthorized, resp.StatusCode == http.StatusForbidden,
 		resp.StatusCode == http.StatusNotFound, resp.StatusCode == http.StatusGone:
 		ok = false
 	default:
-		return false, fmt.Errorf("github /repositories/%d/issues status %d", repoID, resp.StatusCode)
+		return g.readFailed(key, prev, have, fmt.Errorf("github /repositories/%d/issues status %d", repoID, resp.StatusCode))
+	}
+	now = time.Now()
+	e := readEntry{ok: ok, until: now.Add(g.ttl())}
+	if ok {
+		e.staleUntil = now.Add(g.ttl() + staleGrace)
 	}
 	g.mu.Lock()
 	g.pruneLocked()
-	g.reads[key] = readEntry{ok: ok, until: time.Now().Add(g.ttl())}
+	g.reads[key] = e
 	g.mu.Unlock()
 	return ok, nil
+}
+
+// throttled reports whether a 403 from GitHub is a rate limit or abuse
+// throttle rather than a refusal: primary limits exhaust X-RateLimit-Remaining,
+// secondary ones send Retry-After.
+func throttled(resp *http.Response) bool {
+	return resp.Header.Get("X-RateLimit-Remaining") == "0" || resp.Header.Get("Retry-After") != ""
+}
+
+// readFailed handles a probe that could not decide: a remembered success
+// keeps answering, anything else reports the error, remembered briefly so a
+// throttled GitHub is not asked again by every request.
+func (g *GitHub) readFailed(key readKey, prev readEntry, have bool, err error) (bool, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.pruneLocked()
+	now := time.Now()
+	if have && prev.err == nil && now.Before(prev.staleUntil) {
+		prev.until = now.Add(transientTTL)
+		g.reads[key] = prev
+		return prev.ok, nil
+	}
+	g.reads[key] = readEntry{err: err, until: now.Add(transientTTL)}
+	return false, err
 }
 
 // CanAccess reports whether token may read repoID.

@@ -6,8 +6,11 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -173,5 +176,50 @@ func TestServeAfterBackfillError(t *testing.T) {
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK || string(body) != "ok" {
 		t.Fatalf("health = %d %q", resp.StatusCode, body)
+	}
+}
+
+// Every route, not just the ones that read a body, cuts a client that
+// stalls mid-request: net/http drains the unread body of a handler that
+// answered early, and without a deadline that drain never ends.
+func TestEveryRouteCutsAStalledBody(t *testing.T) {
+	cat, err := store.OpenCatalog(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cat.Close() })
+	ln, err := serve(serveArgs{
+		ListenAddr:    "127.0.0.1:0",
+		Catalog:       cat,
+		WebhookSecret: "sekrit",
+		GitHub:        &auth.GitHub{BaseURL: "http://127.0.0.1:1"},
+		ReadDeadline:  300 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Server.Close() })
+	addr := strings.TrimPrefix(ln.BaseURL, "http://")
+
+	for _, c := range []struct{ method, path string }{
+		{"POST", "/health"},
+		{"POST", "/nowhere"},
+		{"POST", "/v1/me"},
+		{"GET", "/webhook/github"},
+		{"POST", "/v1/pipe/car"},
+		{"POST", "/.well-known/appspecific/com.tesla.3p.public-key.pem"},
+	} {
+		conn, err := net.Dial("tcp", addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = fmt.Fprintf(conn, "%s %s HTTP/1.1\r\nHost: x\r\nContent-Length: 200000\r\n\r\nabc", c.method, c.path)
+		_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		start := time.Now()
+		_, _ = io.ReadAll(conn) // returns when the server closes the connection
+		if since := time.Since(start); since > 3*time.Second {
+			t.Errorf("%s %s: connection held %v", c.method, c.path, since)
+		}
+		conn.Close()
 	}
 }

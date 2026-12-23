@@ -14,6 +14,7 @@ import (
 	"github.com/marcelocantos/issuepipe/internal/api"
 	"github.com/marcelocantos/issuepipe/internal/auth"
 	"github.com/marcelocantos/issuepipe/internal/backfill"
+	"github.com/marcelocantos/issuepipe/internal/readlimit"
 	"github.com/marcelocantos/issuepipe/internal/store"
 	"github.com/marcelocantos/issuepipe/internal/tesla"
 	"github.com/marcelocantos/issuepipe/internal/webhook"
@@ -34,6 +35,9 @@ type serveArgs struct {
 	// CarToken the bearer secret its one replica presents.
 	Cars     *tesla.Store
 	CarToken string
+	// ReadDeadline bounds how long a client may take to send any request.
+	// Zero means readlimit.Default.
+	ReadDeadline time.Duration
 }
 
 type listener struct {
@@ -74,6 +78,10 @@ func listen(args serveArgs) (*listener, error) {
 	if err != nil {
 		return nil, fmt.Errorf("listen: %w", err)
 	}
+	readDeadline := args.ReadDeadline
+	if readDeadline <= 0 {
+		readDeadline = readlimit.Default
+	}
 	mux := http.NewServeMux()
 	mux.Handle("/webhook/github", &webhook.Handler{
 		Secret:  args.WebhookSecret,
@@ -92,7 +100,9 @@ func listen(args serveArgs) (*listener, error) {
 		_, _ = w.Write([]byte("ok"))
 	})
 	srv := &http.Server{
-		Handler:           mux,
+		// One read deadline for every route, 404s and early 401s included;
+		// long-poll handlers clear it once they have read the request.
+		Handler:           readlimit.Wrap(mux, readDeadline),
 		ReadHeaderTimeout: 10 * time.Second,
 		// Body deadlines are per handler (webhook, ingest): a server-wide
 		// ReadTimeout would also cut the car pipe's long-lived poll.

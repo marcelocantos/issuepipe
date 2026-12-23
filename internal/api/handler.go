@@ -22,6 +22,7 @@ import (
 
 	"github.com/marcelocantos/issuepipe/internal/auth"
 	"github.com/marcelocantos/issuepipe/internal/ratelog"
+	"github.com/marcelocantos/issuepipe/internal/readlimit"
 	"github.com/marcelocantos/issuepipe/internal/store"
 )
 
@@ -237,6 +238,7 @@ func (h *Handler) repoIssues(w http.ResponseWriter, r *http.Request, path, token
 			http.Error(w, "bad wait_after", http.StatusBadRequest)
 			return
 		}
+		readlimit.Clear(w) // the server's read deadline would cancel the long poll
 		if !h.waitForRevision(r, repoID, after) {
 			return // client went away
 		}

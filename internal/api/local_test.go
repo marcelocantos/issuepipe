@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/marcelocantos/issuepipe/internal/api"
+	"github.com/marcelocantos/issuepipe/internal/readlimit"
 	"github.com/marcelocantos/issuepipe/internal/store"
 )
 
@@ -135,5 +136,27 @@ func TestWaitAfterTimesOutWithTheNormalExport(t *testing.T) {
 	elapsed := time.Since(start)
 	if rr.Code != http.StatusOK || revisionOf(t, rr) != 0 || elapsed < 250*time.Millisecond || elapsed > 3*time.Second {
 		t.Fatalf("timeout after %v: %d %s", elapsed, rr.Code, rr.Body.String())
+	}
+}
+
+// wait_after holds the request open past the server's read deadline; it must
+// still answer rather than be cancelled by it.
+func TestWaitAfterSurvivesTheServerReadDeadline(t *testing.T) {
+	h, _ := localHandler(t, 1500*time.Millisecond)
+	srv := httptest.NewServer(readlimit.Wrap(h, 400*time.Millisecond))
+	defer srv.Close()
+	req, _ := http.NewRequest(http.MethodGet, srv.URL+"/v1/repos/"+itoa(cvRepo)+"/issues?wait_after=5", nil)
+	req.Header.Set("Authorization", "Bearer "+localToken)
+	start := time.Now()
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("long poll broken by the read deadline: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status %d", resp.StatusCode)
+	}
+	if since := time.Since(start); since < 1200*time.Millisecond {
+		t.Fatalf("answered after %v, before the wait", since)
 	}
 }

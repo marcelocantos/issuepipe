@@ -13,10 +13,10 @@ import (
 
 // RateLog logs at most Burst lines in each Every window and counts the
 // rest, which the next window's first line reports. The telemetry port, the
-// webhook endpoints and /v1 are public and answer anyone: a flood of failed handshakes would otherwise
-// fill the log (and cost the process the time to write it) one line each.
-// The zero value allows 5 lines a minute. It is also an io.Writer, for
-// http.Server.ErrorLog.
+// webhook endpoints and /v1 are public and answer anyone: a flood of failed
+// handshakes would otherwise fill the log (and cost the process the time to
+// write it) one line each. The zero value allows 5 lines a minute. It is
+// also an io.Writer, for http.Server.ErrorLog.
 type RateLog struct {
 	Every time.Duration
 	Burst int

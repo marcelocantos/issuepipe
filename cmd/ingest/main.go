@@ -18,6 +18,7 @@ import (
 
 	"cloud.google.com/go/firestore"
 
+	"github.com/marcelocantos/issuepipe/internal/readlimit"
 	"github.com/marcelocantos/issuepipe/internal/relay"
 )
 
@@ -46,11 +47,11 @@ func main() {
 
 	srv := &http.Server{
 		Addr: ":" + envOr("PORT", "8080"),
-		Handler: &relay.Ingest{
+		Handler: readlimit.Wrap(&relay.Ingest{
 			Secret:    secret,
 			Sink:      &relay.FirestoreSink{Client: client},
 			Retention: retention,
-		},
+		}, readlimit.Default),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
