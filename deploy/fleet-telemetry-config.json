@@ -2,7 +2,7 @@
   "_comment": "Body of POST /api/1/vehicles/fleet_telemetry_config, sent through tesla-http-proxy (it signs the config with the app's key). vins and exp are filled in when it is sent; ca is deploy/tesla-telemetry-ca.pem. docs/tesla.md.",
   "vins": [],
   "config": {
-    "hostname": "tesla.marcelocantos.com",
+    "hostname": "issuepipe.fly.dev",
     "port": 4443,
     "ca": "",
     "prefer_typed": true,

@@ -8,6 +8,8 @@ primary_region = "syd"
   LISTEN_ADDR = ":8080"
   DATA_DIR = "/data"
   BACKFILL_ON_START = "true"
+  # Must match the telemetry port's proxy_proto handler below.
+  TESLA_TELEMETRY_PROXY_PROTO = "v2"
 
 [[services]]
   internal_port = 8080
@@ -60,8 +62,13 @@ primary_region = "syd"
     hard_limit = 64
     soft_limit = 48
 
+  # proxy_proto adds a PROXY v2 header with the client's address and
+  # leaves the TLS untouched, so the process can hold one address to a few
+  # connections (internal/tesla maxPerAddr).
   [[services.ports]]
     port = 4443
+    handlers = ["proxy_proto"]
+    proxy_proto_options = { version = "v2" }
 
 [mounts]
   source = "issuepipe_data"

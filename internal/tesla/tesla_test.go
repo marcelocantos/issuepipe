@@ -13,6 +13,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"math/big"
@@ -28,6 +29,7 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/marcelocantos/issuepipe/internal/tesla"
 	"github.com/marcelocantos/sqlpipe/go/sqlpipe"
+	proxyproto "github.com/pires/go-proxyproto"
 	"github.com/teslamotors/fleet-telemetry/messages"
 	"github.com/teslamotors/fleet-telemetry/protos"
 	"google.golang.org/protobuf/proto"
@@ -532,6 +534,9 @@ func TestOverlappingConnectionsKeepTheCarConnected(t *testing.T) {
 	waitConnected(true)
 }
 
+// One car holds at most three sockets, and a car that connects again at
+// that bound gets its place: its oldest socket is closed, not the new one
+// refused (an old socket gone silent behind a NAT must not lock it out).
 func TestOneCarCannotTakeEveryPlace(t *testing.T) {
 	r := newRig(t, testVIN)
 	car := leaf(t, r.carCA, r.carKey, testVIN, x509.ExtKeyUsageClientAuth, nil)
@@ -541,19 +546,38 @@ func TestOneCarCannotTakeEveryPlace(t *testing.T) {
 			c.Close()
 		}
 	}()
-	var refusal int
-	for range 6 {
+	for i := range 6 {
 		ws, resp, err := r.dial(t, &car)
 		if err != nil {
+			code := 0
 			if resp != nil {
-				refusal = resp.StatusCode
+				code = resp.StatusCode
 			}
-			break
+			t.Fatalf("connection %d refused (%d): a car at its bound should evict its oldest socket", i+1, code)
 		}
 		open = append(open, ws)
 	}
-	if len(open) != 3 || refusal != http.StatusServiceUnavailable {
-		t.Fatalf("%d sockets for one car, then %d", len(open), refusal)
+	closed := func(ws *websocket.Conn) bool {
+		_ = ws.SetReadDeadline(time.Now().Add(2 * time.Second))
+		_, _, err := ws.ReadMessage()
+		var ne net.Error
+		return err != nil && !(errors.As(err, &ne) && ne.Timeout())
+	}
+	for i, ws := range open[:3] {
+		if !closed(ws) {
+			t.Fatalf("old socket %d is still open", i+1)
+		}
+	}
+	for i, ws := range open[3:] {
+		_ = ws.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+		_, _, err := ws.ReadMessage()
+		var ne net.Error
+		if !(errors.As(err, &ne) && ne.Timeout()) {
+			t.Fatalf("new socket %d was closed: %v", i+4, err)
+		}
+	}
+	if ok, _ := r.store.IsConnected(testVIN); !ok {
+		t.Fatal("the car shows disconnected while its newest sockets are open")
 	}
 }
 
@@ -596,5 +620,78 @@ func TestASecondFollowerIsRefused(t *testing.T) {
 	time.Sleep(350 * time.Millisecond)
 	if got := post("stranger"); got != http.StatusOK {
 		t.Fatalf("a follower after the lease got %d", got)
+	}
+}
+
+// Behind Fly's proxy_proto handler the listener sees each client's true
+// address: one address is held to its bound and closed at once beyond it,
+// another address still gets in, and a connection with no PROXY header is
+// refused. A car then completes its handshake as before.
+func TestProxyProtocolBoundsEachAddress(t *testing.T) {
+	r := newRigWith(t, func(tel *tesla.Telemetry) {
+		tel.ProxyProtocol = true
+		tel.HandshakeTimeout = 5 * time.Second
+	}, testVIN)
+	header := func(src string) []byte {
+		h := proxyproto.HeaderProxyFromAddrs(2, &net.TCPAddr{IP: net.ParseIP(src), Port: 40000}, &net.TCPAddr{IP: net.ParseIP("10.0.0.1"), Port: 4443})
+		b, err := h.Format()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	// open sends a header and nothing more, then reports whether the
+	// server closed the connection within a short wait.
+	open := func(src string, withHeader bool) (net.Conn, bool) {
+		c, err := net.Dial("tcp", r.addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { c.Close() })
+		if withHeader {
+			if _, err := c.Write(header(src)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		_ = c.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+		_, err = c.Read(make([]byte, 1))
+		var ne net.Error
+		return c, !(errors.As(err, &ne) && ne.Timeout())
+	}
+	for i := range 6 {
+		if _, closed := open("203.0.113.5", true); closed {
+			t.Fatalf("connection %d from one address was closed under its bound", i+1)
+		}
+	}
+	if _, closed := open("203.0.113.5", true); !closed {
+		t.Fatal("a seventh connection from one address was kept")
+	}
+	if _, closed := open("203.0.113.6", true); closed {
+		t.Fatal("another address was shut out")
+	}
+
+	// A car with a header completes its mutual TLS and websocket.
+	car := leaf(t, r.carCA, r.carKey, testVIN, x509.ExtKeyUsageClientAuth, nil)
+	d := websocket.Dialer{
+		TLSClientConfig: &tls.Config{RootCAs: r.serverCA, Certificates: []tls.Certificate{car}},
+		NetDial: func(network, addr string) (net.Conn, error) {
+			c, err := net.Dial(network, addr)
+			if err == nil {
+				_, err = c.Write(header("198.51.100.7"))
+			}
+			return c, err
+		},
+		HandshakeTimeout: 5 * time.Second,
+	}
+	ws, _, err := d.Dial("wss://"+r.addr+"/", nil)
+	if err != nil {
+		t.Fatalf("a car behind the proxy could not connect: %v", err)
+	}
+	ws.Close()
+	// No header at all: not served (Fly always sends one).
+	plain := websocket.Dialer{TLSClientConfig: &tls.Config{RootCAs: r.serverCA, Certificates: []tls.Certificate{car}}, HandshakeTimeout: 5 * time.Second}
+	if ws, _, err := plain.Dial("wss://"+r.addr+"/", nil); err == nil {
+		ws.Close()
+		t.Fatal("a connection with no PROXY header was served")
 	}
 }

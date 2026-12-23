@@ -7,6 +7,7 @@ require (
 	cloud.google.com/go/secretmanager v1.25.0
 	github.com/gorilla/websocket v1.5.3
 	github.com/marcelocantos/sqlpipe/go/sqlpipe v0.44.0
+	github.com/pires/go-proxyproto v0.16.0
 	github.com/teslamotors/fleet-telemetry v0.10.2
 	golang.org/x/net v0.63.0
 	google.golang.org/grpc v1.85.0

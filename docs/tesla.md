@@ -34,13 +34,20 @@ car's certificate is checked is bounded:
 - A new connection has **10 s** for its TLS handshake and request headers
   (`ReadHeaderTimeout`, which net/http also uses as the handshake limit);
   a silent one is closed and its place freed. `IdleTimeout` is 60 s.
-- After authentication, at most 8 sockets in all and 3 per car.
+- After authentication, at most 8 sockets in all and 3 per car. A car
+  that connects again at its bound has its **oldest** socket closed for
+  the new one, rather than being refused: an old socket gone silent behind
+  a NAT would otherwise lock the car out until it timed out.
+- Fly's `proxy_proto` handler (v2) puts the client's address in front of
+  the TLS bytes (`TESLA_TELEMETRY_PROXY_PROTO=v2`, set in `fly.toml` with
+  the handler; the two must match). One address holds at most **6**
+  connections; beyond that a connection is closed as soon as its header is
+  read, freeing its place. A connection with no header is not served.
 - Log lines a stranger can make (handshake failures, a car not on the
   allowlist) are held to 5 a minute each, with a count of the rest. The
   refusal log gives a running count, never a VIN.
-- A connection flood cannot be told from the car by address (Fly's proxy
-  is in front of both), so a determined flood can still make a car wait
-  for its place; the car retries on its own schedule.
+- A flood from many addresses can still make a car wait for one of the
+  64 places; the car retries on its own schedule.
 - A record's field numbers this build does not know are skipped, and a
   row with an odd name, an unknown kind or text over 1 KiB is not stored.
 - `connected` is counted per car: a car that reconnects before its old
@@ -75,7 +82,8 @@ telemetry config (`ca`), so the server certificate comes from a private
 CA made by `tools/tesla-secrets gen`. The CA certificate is public
 (`deploy/tesla-telemetry-ca.pem`); its key was discarded after signing.
 The server certificate names `tesla.marcelocantos.com` and
-`issuepipe.fly.dev`, so either name works as the config's `hostname`.
+`issuepipe.fly.dev`; the config's `hostname` is `issuepipe.fly.dev`, the
+app's registered domain (the owner chose no custom domain, 2026-12-23).
 
 ## Configuring a car
 

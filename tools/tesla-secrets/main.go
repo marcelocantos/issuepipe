@@ -45,6 +45,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"math/big"
 	"os"
 	"os/exec"
@@ -127,6 +128,11 @@ func generate(v vault, names []string, caPath string) error {
 		if _, err := v.load(item[0], item[1]); err == nil {
 			return fmt.Errorf("%s / %s already exists; delete it first to rotate", item[0], item[1])
 		}
+	}
+	// The CA file is the cars' trust anchor (it is in their telemetry
+	// config): a new one must never replace it unseen.
+	if _, err := os.Lstat(caPath); err == nil || !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("%s already exists; move it aside first to rotate", caPath)
 	}
 
 	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -229,7 +235,9 @@ func generate(v vault, names []string, caPath string) error {
 			return rollback(err)
 		}
 	}
-	if err := os.Rename(tmp.Name(), caPath); err != nil {
+	// Link, not rename: a link fails if a file appeared at caPath
+	// meanwhile, where a rename would replace it.
+	if err := os.Link(tmp.Name(), caPath); err != nil {
 		return rollback(err)
 	}
 	fmt.Fprintf(os.Stderr, "stored the telemetry key, certificate (%s) and car pipe token; CA certificate in %s\n",

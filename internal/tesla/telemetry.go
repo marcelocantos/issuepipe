@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	proxyproto "github.com/pires/go-proxyproto"
 	logger "github.com/teslamotors/fleet-telemetry/logger"
 	"github.com/teslamotors/fleet-telemetry/messages"
 	"github.com/teslamotors/fleet-telemetry/protos"
@@ -48,7 +49,10 @@ const (
 	// maxConnections bounds authenticated car sockets. Two cars use two.
 	maxConnections = 8
 	// maxPerVIN bounds one car's sockets: it may reconnect while its old
-	// socket lingers, but not take the others' places.
+	// socket lingers, but not take the others' places. A car at the bound
+	// that connects again has its oldest socket closed for the new one:
+	// the newest is the one it is using (a car whose old socket went
+	// silent behind a NAT must not be locked out for idleLimit).
 	maxPerVIN = 3
 	// maxPending bounds every open connection on the public port, before
 	// authentication included: a TCP connection that has not yet proved
@@ -83,15 +87,25 @@ type Telemetry struct {
 	// handshakeLimit (tests).
 	MaxPending       int
 	HandshakeTimeout time.Duration
+	// ProxyProtocol says Fly's proxy opens every connection with a PROXY
+	// protocol header (fly.toml handlers = ["proxy_proto"]): the client's
+	// true address, so one address can be held to maxPerAddr connections.
+	// Without it every connection seems to come from the proxy.
+	ProxyProtocol bool
 
-	mu      sync.Mutex
-	open    int
-	perVIN  map[string]int
+	mu     sync.Mutex
+	open   int
+	perVIN map[string]int
+	// sockets are each car's admitted sockets, oldest first, the ones a
+	// newer connection may evict. An evicted one counts in open and perVIN
+	// until its handler returns.
+	sockets map[string][]*socket
 	refused atomic.Int64
 	// refusals and handshakes are the public port's log lines, each kind
 	// held to a few a minute: anyone on the internet can make them.
 	refusals   RateLog
 	handshakes RateLog
+	byAddr     RateLog
 }
 
 // TLSConfig is the server side of the car's mutual TLS.
@@ -116,6 +130,13 @@ func (t *Telemetry) Serve(ctx context.Context, ln net.Listener) error {
 	}
 	// Under the TLS layer, so a connection holds its place from accept to
 	// close, authenticated or not.
+	if t.ProxyProtocol {
+		ln = &perAddr{
+			Listener: &proxyproto.Listener{Listener: ln, ReadHeaderTimeout: hs},
+			max:      maxPerAddr,
+			refused:  &t.byAddr,
+		}
+	}
 	ln = netutil.LimitListener(ln, pending)
 	srv := &http.Server{
 		Handler: t,
@@ -166,16 +187,20 @@ func (t *Telemetry) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
-	if !t.enter(vin) {
+	s := t.enter(vin)
+	if s == nil {
 		http.Error(w, "busy", http.StatusServiceUnavailable)
 		return
 	}
-	defer t.leave(vin)
+	defer t.leave(vin, s)
 	ws, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		return // Upgrade has answered.
 	}
 	defer ws.Close()
+	if !t.attach(s, ws) {
+		return // a newer socket of this car took its place meanwhile
+	}
 	ws.SetReadLimit(telemetry.SizeLimit + 1024)
 
 	lg, err := logger.NewBasicLogrusLogger("tesla-telemetry")
@@ -192,18 +217,39 @@ func (t *Telemetry) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	t.readLoop(ws, serializer, vin)
 }
 
-// enter admits a socket for vin unless the process or the car is at its
-// bound. The first socket of a car marks it connected; a later one leaves
-// it so.
-func (t *Telemetry) enter(vin string) bool {
+// socket is one admitted car socket.
+type socket struct {
+	ws      *websocket.Conn // nil until upgraded
+	evicted bool
+}
+
+// enter admits a socket for vin, or returns nil when the process is at its
+// bound and the car has no socket to give up. A car at its own bound, or
+// at the process's, has its oldest socket closed for the new one. The
+// first socket of a car marks it connected; a later one leaves it so.
+func (t *Telemetry) enter(vin string) *socket {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.open >= maxConnections || t.perVIN[vin] >= maxPerVIN {
-		return false
+	live := t.sockets[vin]
+	if t.open >= maxConnections || len(live) >= maxPerVIN {
+		if len(live) == 0 {
+			return nil
+		}
+		oldest := live[0]
+		t.sockets[vin] = live[1:]
+		oldest.evicted = true
+		if oldest.ws != nil {
+			// Its read fails at once and its handler leaves.
+			_ = oldest.ws.NetConn().Close()
+		}
+		log.Printf("telemetry: a car connected again at its bound; its oldest socket was closed")
 	}
 	if t.perVIN == nil {
 		t.perVIN = map[string]int{}
+		t.sockets = map[string][]*socket{}
 	}
+	s := &socket{}
+	t.sockets[vin] = append(t.sockets[vin], s)
 	if t.perVIN[vin] == 0 {
 		if err := t.Store.Connected(vin, true, time.Now().UnixMilli()); err != nil {
 			log.Printf("telemetry: %v", err)
@@ -211,15 +257,36 @@ func (t *Telemetry) enter(vin string) bool {
 	}
 	t.perVIN[vin]++
 	t.open++
-	return true
+	return s
+}
+
+// attach records the upgraded connection, so a later socket can evict it;
+// false when it was evicted before it got here.
+func (t *Telemetry) attach(s *socket, ws *websocket.Conn) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	s.ws = ws
+	return !s.evicted
 }
 
 // leave frees a socket. The car is disconnected only when its last one
 // closes: a car that reconnected before its old socket timed out is
 // still connected.
-func (t *Telemetry) leave(vin string) {
+func (t *Telemetry) leave(vin string, s *socket) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if !s.evicted {
+		live := t.sockets[vin]
+		for i, x := range live {
+			if x == s {
+				t.sockets[vin] = append(live[:i:i], live[i+1:]...)
+				break
+			}
+		}
+		if len(t.sockets[vin]) == 0 {
+			delete(t.sockets, vin)
+		}
+	}
 	t.open--
 	if t.perVIN[vin]--; t.perVIN[vin] > 0 {
 		return

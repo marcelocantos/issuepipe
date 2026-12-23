@@ -10,7 +10,7 @@ import (
 
 func env(t *testing.T, kv map[string]string) {
 	t.Helper()
-	for _, k := range []string{"TESLA_TELEMETRY_CERT", "TESLA_TELEMETRY_KEY", "TESLA_VINS", "JEVONS_CAR_TOKEN"} {
+	for _, k := range []string{"TESLA_TELEMETRY_CERT", "TESLA_TELEMETRY_KEY", "TESLA_VINS", "JEVONS_CAR_TOKEN", "TESLA_TELEMETRY_PROXY_PROTO"} {
 		t.Setenv(k, "")
 	}
 	t.Setenv("GITHUB_WEBHOOK_SECRET", "sekrit")
@@ -32,6 +32,7 @@ func TestTeslaMisconfigurationDoesNotStopTheWebhooks(t *testing.T) {
 		"key without cert": {map[string]string{"TESLA_TELEMETRY_KEY": "x", "TESLA_VINS": "V"}, "set together", false, false},
 		"no VINs":          {map[string]string{"TESLA_TELEMETRY_CERT": "x", "TESLA_TELEMETRY_KEY": "y"}, "TESLA_VINS", false, false},
 		"short token":      {map[string]string{"JEVONS_CAR_TOKEN": "short"}, "32 characters", false, false},
+		"proxy proto v1":   {map[string]string{"TESLA_TELEMETRY_CERT": "x", "TESLA_TELEMETRY_KEY": "y", "TESLA_VINS": "V", "TESLA_TELEMETRY_PROXY_PROTO": "v1"}, "v2 or empty", false, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			env(t, tc.env)
@@ -50,9 +51,9 @@ func TestTeslaMisconfigurationDoesNotStopTheWebhooks(t *testing.T) {
 }
 
 func TestGoodTeslaSettingsStayOn(t *testing.T) {
-	env(t, map[string]string{"TESLA_TELEMETRY_CERT": "c", "TESLA_TELEMETRY_KEY": "k", "TESLA_VINS": "A, B", "JEVONS_CAR_TOKEN": strings.Repeat("t", 32)})
+	env(t, map[string]string{"TESLA_TELEMETRY_CERT": "c", "TESLA_TELEMETRY_KEY": "k", "TESLA_VINS": "A, B", "JEVONS_CAR_TOKEN": strings.Repeat("t", 32), "TESLA_TELEMETRY_PROXY_PROTO": "v2"})
 	c, err := FromEnv()
-	if err != nil || len(c.TeslaProblems) != 0 || c.TeslaCertPEM == "" || len(c.TeslaVINs) != 2 || c.CarPipeToken == "" {
+	if err != nil || len(c.TeslaProblems) != 0 || c.TeslaCertPEM == "" || len(c.TeslaVINs) != 2 || c.CarPipeToken == "" || !c.TeslaProxyProto {
 		t.Fatalf("%+v %v", c, err)
 	}
 }

@@ -115,3 +115,22 @@ func TestStageNeverShowsFlysOutput(t *testing.T) {
 		t.Fatalf("missing fly: %v", err)
 	}
 }
+
+// gen never replaces a CA file that is already there, even with an empty
+// keychain: that file is in the cars' telemetry config.
+func TestGenKeepsAnExistingCAFile(t *testing.T) {
+	ca := filepath.Join(t.TempDir(), "ca.pem")
+	if err := os.WriteFile(ca, []byte("the cars' CA"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	v := &fakeVault{items: map[string]string{}}
+	if err := generate(v, []string{"example.test"}, ca); err == nil || !strings.Contains(err.Error(), "already exists") {
+		t.Fatalf("gen over an existing CA file: %v", err)
+	}
+	if b, _ := os.ReadFile(ca); string(b) != "the cars' CA" {
+		t.Fatalf("the CA file was replaced: %q", b)
+	}
+	if len(v.items) != 0 {
+		t.Fatalf("%d keychain items made", len(v.items))
+	}
+}
