@@ -816,7 +816,7 @@ func TestAcceptedPeerIsLoggedOnce(t *testing.T) {
 func TestModeNamesTheConfiguredPeers(t *testing.T) {
 	def := (&tesla.Telemetry{ProxyProtocol: true}).Mode()
 	set := (&tesla.Telemetry{ProxyProtocol: true, ProxyPeers: []string{"172.19.0.0/16", "198.51.100.9"}}).Mode()
-	if !strings.Contains(def, "private peers only (default)") || !strings.Contains(set, "172.19.0.0/16, 198.51.100.9") {
+	if !strings.Contains(def, "Fly's proxy range and loopback only (default)") || !strings.Contains(set, "172.19.0.0/16, 198.51.100.9") {
 		t.Errorf("modes: %q / %q", def, set)
 	}
 }

@@ -43,8 +43,8 @@ car's certificate is checked is bounded:
   the handler; the two must match). The startup log line says which mode
   is on. Every connection must open with a **v2** header (none, or a v1
   text header, is closed unread), and a header is believed only from a
-  private, loopback or link-local peer (Fly's proxy reaches the machine
-  over its private network); a connection from anywhere else is dropped at
+  peer in Fly's proxy range (172.16.0.0/12; the proxy was seen connecting
+  from 172.16.5.10) or loopback; a connection from anywhere else is dropped at
   accept and counted in a log line that names the peer. The default can be
   replaced with `TESLA_TELEMETRY_PROXY_PEERS` (comma-separated CIDR ranges
   or addresses; `fly secrets set` or `fly.toml` `[env]`); a bad entry

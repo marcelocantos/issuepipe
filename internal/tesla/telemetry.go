@@ -95,11 +95,9 @@ type Telemetry struct {
 	ProxyProtocol bool
 	// ProxyPeers are the addresses (CIDR ranges, or single IPs) a PROXY
 	// header is believed from; a connection from anywhere else is dropped
-	// at accept. Empty means private, loopback and link-local space
-	// (defaultProxyPeers): Fly's proxy reaches the machine over its private
-	// network, and a machine with no public address is reachable from the
-	// internet only through that proxy. It does not tell Fly's proxy from
-	// another app on the same private network.
+	// at accept. Empty means defaultProxyPeers: the range Fly's proxy
+	// was seen connecting from, and loopback. It does not tell Fly's proxy
+	// from anything else in that range.
 	ProxyPeers []string
 
 	mu     sync.Mutex
@@ -125,9 +123,12 @@ type Telemetry struct {
 
 // defaultProxyPeers are where a PROXY header is trusted from by default.
 var defaultProxyPeers = []string{
-	"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7", // private
+	// Fly's proxy was seen (2026-12-23, syd) connecting from 172.16.5.10;
+	// 172.16.0.0/12 leaves room for its other hosts. Loopback is for local
+	// runs and tests. If the proxy ever comes from elsewhere the log says
+	// "dropped a connection from <address>"; set TESLA_TELEMETRY_PROXY_PEERS.
+	"172.16.0.0/12",
 	"127.0.0.0/8", "::1/128", // loopback
-	"169.254.0.0/16", "fe80::/10", // link-local
 }
 
 // proxyPolicy is the PROXY protocol policy: every connection must open with
@@ -208,7 +209,7 @@ func (t *Telemetry) Mode() string {
 	if !t.ProxyProtocol {
 		return "PROXY protocol OFF: every connection seems to come from Fly's proxy, so the per-address bound is inactive (a fly.toml proxy_proto handler would then make every handshake fail)"
 	}
-	peers := "private peers only (default)"
+	peers := "Fly's proxy range and loopback only (default)"
 	if len(t.ProxyPeers) > 0 {
 		peers = "peers " + strings.Join(t.ProxyPeers, ", ") + " only"
 	}
