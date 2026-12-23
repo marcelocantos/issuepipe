@@ -49,7 +49,7 @@ type RepoDB struct {
 
 // OpenCatalog creates or opens a catalog rooted at dir.
 func OpenCatalog(dir string) (*Catalog, error) {
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("create data dir: %w", err)
 	}
 	return &Catalog{

@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/marcelocantos/issuepipe/internal/auth"
+	"github.com/marcelocantos/issuepipe/internal/ratelog"
 	"github.com/marcelocantos/issuepipe/internal/store"
 )
 
@@ -73,6 +74,9 @@ func FixedRepos(ids ...int64) func() map[int64]struct{} {
 	return func() map[int64]struct{} { return m }
 }
 
+// authLog limits the log lines a stranger can trigger by sending bad tokens.
+var authLog ratelog.RateLog
+
 const defaultMaxWait = 60 * time.Second
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -96,8 +100,13 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	} else {
 		var err error
 		user, allowed, err = h.GitHub.Resolve(r.Context(), token)
+		if errors.Is(err, auth.ErrBusy) {
+			w.Header().Set("Retry-After", "2")
+			http.Error(w, "busy, retry shortly", http.StatusServiceUnavailable)
+			return
+		}
 		if err != nil {
-			log.Printf("auth: %v", err)
+			authLog.Printf("auth: %v", err)
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
@@ -109,15 +118,15 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case path == "/connect" && h.Local != nil && h.Local.Connector != nil:
 		h.connect(w, r)
 	case r.Method == http.MethodGet && (path == "/repos" || path == "/repos/"):
-		h.listRepos(w, allowed)
+		h.listRepos(w, r, token, allowed)
 	case r.Method == http.MethodGet && strings.HasPrefix(path, "/repos/"):
-		h.repoIssues(w, r, path, allowed)
+		h.repoIssues(w, r, path, token, allowed)
 	default:
 		http.NotFound(w, r)
 	}
 }
 
-func (h *Handler) listRepos(w http.ResponseWriter, allowed map[int64]struct{}) {
+func (h *Handler) listRepos(w http.ResponseWriter, r *http.Request, token string, allowed map[int64]struct{}) {
 	if h.Local != nil {
 		// Configured repositories are readable before their first delivery.
 		out := make([]int64, 0, len(allowed))
@@ -152,13 +161,33 @@ func (h *Handler) listRepos(w http.ResponseWriter, allowed map[int64]struct{}) {
 			}
 		}
 	}
+	// Appearing in /user/repos is not proof of access: probe each candidate
+	// with the caller's own token (cached per token and repository).
+	readable := out[:0]
+	for _, id := range out {
+		ok, err := h.GitHub.CanReadIssues(r.Context(), token, id)
+		if errors.Is(err, auth.ErrBusy) {
+			w.Header().Set("Retry-After", "2")
+			http.Error(w, "busy, retry shortly", http.StatusServiceUnavailable)
+			return
+		}
+		if err != nil {
+			authLog.Printf("auth: probe repo %d: %v", id, err)
+			http.Error(w, "bad gateway", http.StatusBadGateway)
+			return
+		}
+		if ok {
+			readable = append(readable, id)
+		}
+	}
+	out = readable
 	if out == nil {
 		out = []int64{}
 	}
 	writeJSON(w, map[string]any{"repos": out})
 }
 
-func (h *Handler) repoIssues(w http.ResponseWriter, r *http.Request, path string, allowed map[int64]struct{}) {
+func (h *Handler) repoIssues(w http.ResponseWriter, r *http.Request, path, token string, allowed map[int64]struct{}) {
 	// /repos/{id}/issues or /repos/{id}
 	rest := strings.TrimPrefix(path, "/repos/")
 	parts := strings.Split(strings.Trim(rest, "/"), "/")
@@ -176,6 +205,25 @@ func (h *Handler) repoIssues(w http.ResponseWriter, r *http.Request, path string
 		// always 403 when not in authorized set.
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
+	}
+	if h.Local == nil {
+		// "Appears in /user/repos" is not access: ask GitHub for the repo's
+		// issues with the caller's token (cached).
+		ok, err := h.GitHub.CanReadIssues(r.Context(), token, repoID)
+		if errors.Is(err, auth.ErrBusy) {
+			w.Header().Set("Retry-After", "2")
+			http.Error(w, "busy, retry shortly", http.StatusServiceUnavailable)
+			return
+		}
+		if err != nil {
+			authLog.Printf("auth: probe repo %d: %v", repoID, err)
+			http.Error(w, "bad gateway", http.StatusBadGateway)
+			return
+		}
+		if !ok {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
 	}
 	// Require .../issues for the export (or bare repo id also exports).
 	if len(parts) > 1 && parts[1] != "issues" {

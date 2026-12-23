@@ -70,11 +70,12 @@ paths 404.
 | Item | Value | Stability |
 |------|-------|-----------|
 | Header | `Authorization: Bearer <token>` (also `bearer `) | **Stable** |
-| Alternate header | `X-GitHub-Token: <token>` | **Fluid** |
+| Alternate header | none (`X-GitHub-Token` removed: nothing used it) | — |
 | Token kind | GitHub user access token (PAT or App user-to-server if GitHub accepts it) | **Fluid** |
 | Identity | `GET {GITHUB_API}/user` | **Stable** |
 | Repo scope | `GET {GITHUB_API}/user/repos` numeric `id`s | **Stable** |
-| Cache | In-process, keyed by raw token, default TTL 60s | **Fluid** |
+| Cache | In-process, keyed by SHA-256 of the token, default TTL 60s; a rejected token is remembered 60s; malformed tokens never reach GitHub; at most 8 uncached lookups at once (503 `Retry-After` beyond) | **Fluid** |
+| Repo access | In `/user/repos` **and** `GET /repositories/{id}/issues` succeeds with the caller's token (cached per token and repo) | **Fluid** |
 | Local ACL | none | **Stable** (there isn’t one) |
 
 ## Export issue object (`/v1/repos/{id}/issues`)

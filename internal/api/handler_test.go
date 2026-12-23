@@ -48,18 +48,21 @@ func TestExportScopedByToken(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/user", func(w http.ResponseWriter, r *http.Request) {
 		tok := auth.BearerToken(r)
-		if tok == "alice" {
+		if tok == "ghp_alicealicealicealicealiceal" {
 			_ = json.NewEncoder(w).Encode(map[string]any{"id": 1, "login": "alice"})
 			return
 		}
 		http.Error(w, "no", 401)
 	})
 	mux.HandleFunc("/user/repos", func(w http.ResponseWriter, r *http.Request) {
-		if auth.BearerToken(r) == "alice" {
+		if auth.BearerToken(r) == "ghp_alicealicealicealicealiceal" {
 			_ = json.NewEncoder(w).Encode([]map[string]any{{"id": 100}})
 			return
 		}
 		http.Error(w, "no", 401)
+	})
+	mux.HandleFunc("/repositories/", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode([]map[string]any{})
 	})
 	ghSrv := httptest.NewServer(mux)
 	t.Cleanup(ghSrv.Close)
@@ -71,7 +74,7 @@ func TestExportScopedByToken(t *testing.T) {
 
 	// Alice can list only 100 among Masters she can access.
 	req := httptest.NewRequest(http.MethodGet, "/v1/repos", nil)
-	req.Header.Set("Authorization", "Bearer alice")
+	req.Header.Set("Authorization", "Bearer ghp_alicealicealicealicealiceal")
 	rr := httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
 	if rr.Code != 200 {
@@ -89,7 +92,7 @@ func TestExportScopedByToken(t *testing.T) {
 
 	// Forbidden for 300.
 	req = httptest.NewRequest(http.MethodGet, "/v1/repos/300/issues", nil)
-	req.Header.Set("Authorization", "Bearer alice")
+	req.Header.Set("Authorization", "Bearer ghp_alicealicealicealicealiceal")
 	rr = httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
 	if rr.Code != http.StatusForbidden {
@@ -98,7 +101,7 @@ func TestExportScopedByToken(t *testing.T) {
 
 	// Allowed for 100.
 	req = httptest.NewRequest(http.MethodGet, "/v1/repos/100/issues", nil)
-	req.Header.Set("Authorization", "Bearer alice")
+	req.Header.Set("Authorization", "Bearer ghp_alicealicealicealicealiceal")
 	rr = httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
 	if rr.Code != 200 {
@@ -125,4 +128,35 @@ func TestExportScopedByToken(t *testing.T) {
 
 func itoa(id int64) string {
 	return strconv.FormatInt(id, 10)
+}
+
+// Appearing in /user/repos is not access: the issues probe with the caller's
+// own token decides.
+func TestRepoInListingButIssuesProbeDeniedIsForbidden(t *testing.T) {
+	const tok = "ghp_alicealicealicealicealiceal"
+	mux := http.NewServeMux()
+	mux.HandleFunc("/user", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"id": 1, "login": "alice"})
+	})
+	mux.HandleFunc("/user/repos", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode([]map[string]any{{"id": 100}})
+	})
+	mux.HandleFunc("/repositories/", func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "Not Found", http.StatusNotFound)
+	})
+	gh := httptest.NewServer(mux)
+	t.Cleanup(gh.Close)
+	cat, err := store.OpenCatalog(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cat.Close() })
+	h := &api.Handler{Catalog: cat, GitHub: &auth.GitHub{BaseURL: gh.URL, HTTP: gh.Client()}}
+	req := httptest.NewRequest(http.MethodGet, "/v1/repos/100/issues", nil)
+	req.Header.Set("Authorization", "Bearer "+tok)
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	if rr.Code != http.StatusForbidden {
+		t.Fatalf("status %d, want 403", rr.Code)
+	}
 }

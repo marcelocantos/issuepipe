@@ -21,7 +21,7 @@ func fakeGitHub(t *testing.T) *auth.GitHub {
 	t.Helper()
 	mux := http.NewServeMux()
 	mux.HandleFunc("/user", func(w http.ResponseWriter, r *http.Request) {
-		if auth.BearerToken(r) != "alice" {
+		if auth.BearerToken(r) != "ghp_alicealicealicealicealiceal" {
 			http.Error(w, "no", http.StatusUnauthorized)
 			return
 		}
@@ -29,6 +29,9 @@ func fakeGitHub(t *testing.T) *auth.GitHub {
 	})
 	mux.HandleFunc("/user/repos", func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode([]map[string]any{{"id": 100}, {"id": 777}})
+	})
+	mux.HandleFunc("/repositories/", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode([]map[string]any{})
 	})
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
@@ -38,7 +41,7 @@ func fakeGitHub(t *testing.T) *auth.GitHub {
 func get(t *testing.T, h http.Handler, path string) []byte {
 	t.Helper()
 	req := httptest.NewRequest(http.MethodGet, path, nil)
-	req.Header.Set("Authorization", "Bearer alice")
+	req.Header.Set("Authorization", "Bearer ghp_alicealicealicealicealiceal")
 	rr := httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
 	if rr.Code != http.StatusOK {

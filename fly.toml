@@ -35,6 +35,8 @@ primary_region = "syd"
   [[services.ports]]
     port = 80
     handlers = ["http"]
+    # Bearer tokens must never cross port 80 in clear text: redirect.
+    force_https = true
 
   [[services.http_checks]]
     interval = "15s"

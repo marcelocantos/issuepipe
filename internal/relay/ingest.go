@@ -12,14 +12,17 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/marcelocantos/issuepipe/internal/ghsig"
+	"github.com/marcelocantos/issuepipe/internal/ratelog"
 )
 
 // Collection is the Firestore collection that holds deliveries.
@@ -29,9 +32,21 @@ const Collection = "deliveries"
 // Firestore document (1 MiB including field names and metadata).
 const MaxStoredBody = 900 << 10
 
-// MaxRequestBody bounds the raw request. GitHub never sends a webhook
-// payload over 25 MB.
-const MaxRequestBody = 25 << 20
+// MaxRequestBody bounds the raw request, which is read before the signature
+// can be checked (the HMAC needs the whole body), so it is what a stranger
+// can make the ingest buffer. GitHub allows payloads up to 25 MB, but the
+// events issuepipe uses (issues, issue_comment) are small, and an oversized
+// delivery of any event was only ever stored trimmed to identifying fields.
+// 8 MiB keeps nearly every push whole while cutting the stranger's cost to a
+// third. A larger delivery is refused with 413 and shows as failed in
+// GitHub, whence it can be redelivered after a deliberate change here.
+const MaxRequestBody = 8 << 20
+
+// bodyReadTimeout bounds how long a client may take to send the body.
+const bodyReadTimeout = 20 * time.Second
+
+// rejectLog limits the log lines a stranger can trigger.
+var rejectLog ratelog.RateLog
 
 // DefaultRetention is how long a delivery stays in Firestore before its TTL
 // removes it. A laptop offline for longer recovers current issue state by
@@ -101,6 +116,22 @@ func (h *Ingest) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	// Cheap checks before buffering anything: a delivery GitHub signed has
+	// all of these, a stranger's usually does not.
+	if !wellFormedSignature(r.Header.Get("X-Hub-Signature-256")) {
+		rejectLog.Printf("ingest: reject delivery without a well-formed signature")
+		http.Error(w, "invalid signature", http.StatusUnauthorized)
+		return
+	}
+	if r.Header.Get("X-GitHub-Event") == "" || !validDeliveryID(r.Header.Get("X-GitHub-Delivery")) {
+		http.Error(w, "missing X-GitHub-Event or invalid X-GitHub-Delivery", http.StatusBadRequest)
+		return
+	}
+	if r.ContentLength > MaxRequestBody {
+		http.Error(w, "body too large", http.StatusRequestEntityTooLarge)
+		return
+	}
+	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(bodyReadTimeout))
 	body, err := io.ReadAll(io.LimitReader(r.Body, MaxRequestBody+1))
 	if err != nil {
 		http.Error(w, "read body", http.StatusBadRequest)
@@ -111,7 +142,7 @@ func (h *Ingest) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := ghsig.Verify(h.Secret, body, r.Header.Get("X-Hub-Signature-256")); err != nil {
-		log.Printf("ingest: reject signature: %v", err)
+		rejectLog.Printf("ingest: reject signature: %v", err)
 		http.Error(w, "invalid signature", http.StatusUnauthorized)
 		return
 	}
@@ -173,6 +204,17 @@ func (h *Ingest) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	} else {
 		_, _ = w.Write([]byte(`{"ok":true,"stored":false,"duplicate":true}`))
 	}
+}
+
+// wellFormedSignature reports whether header looks like "sha256=<64 hex>".
+func wellFormedSignature(header string) bool {
+	const prefix = "sha256="
+	h := strings.TrimSpace(header)
+	if !strings.HasPrefix(h, prefix) || len(h) != len(prefix)+64 {
+		return false
+	}
+	_, err := hex.DecodeString(h[len(prefix):])
+	return err == nil
 }
 
 // validDeliveryID accepts GitHub's delivery GUIDs. The id becomes a

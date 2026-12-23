@@ -24,6 +24,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
  && rm -rf /var/lib/apt/lists/* \
  && mkdir -p /data
 COPY --from=build /issuepipe /issuepipe
+# The entrypoint chowns the volume to uid 10001, then drops to it (setpriv,
+# from util-linux, is in the base image). It cannot be a plain USER: a Fly
+# volume made by an earlier root-run release is root-owned.
+COPY docker-entrypoint.sh /docker-entrypoint.sh
 EXPOSE 8080 8443
 ENV LISTEN_ADDR=:8080 DATA_DIR=/data
-CMD ["/issuepipe"]
+ENTRYPOINT ["/docker-entrypoint.sh"]

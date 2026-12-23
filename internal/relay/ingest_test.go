@@ -196,3 +196,35 @@ func TestOversizedOtherEventKeepsIdentity(t *testing.T) {
 		t.Fatalf("truncated=%v stored %v", d.Truncated, stored)
 	}
 }
+
+// A stranger's body is buffered before its signature can be checked, so the
+// pre-signature cap is what bounds the ingest's memory per request.
+func TestIngestRefusesBodyOverPreSignatureCap(t *testing.T) {
+	sink := &memSink{}
+	h := newIngest(sink)
+	body := bytes.Repeat([]byte("x"), MaxRequestBody+1)
+	rr := post(t, h, "ping", "big-1", body, ghsig.Sign(testSecret, body))
+	if rr.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversize body: %d", rr.Code)
+	}
+	if len(sink.docs) != 0 {
+		t.Fatal("oversize body stored")
+	}
+}
+
+// A request with no well-formed signature is refused before its body is read.
+func TestIngestRefusesMalformedSignatureWithoutReadingBody(t *testing.T) {
+	h := newIngest(&memSink{})
+	req := httptest.NewRequest(http.MethodPost, "/", &panicReader{})
+	req.Header.Set("X-GitHub-Event", "ping")
+	req.Header.Set("X-GitHub-Delivery", "a-1")
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	if rr.Code != http.StatusUnauthorized {
+		t.Fatalf("no signature: %d", rr.Code)
+	}
+}
+
+type panicReader struct{}
+
+func (*panicReader) Read([]byte) (int, error) { panic("body read before signature shape was checked") }

@@ -44,7 +44,7 @@ Unauthenticated:
   `{"ok":true,"changed":<bool>}`. `ping`, other events and pull request
   comments return 200 without write.
 
-Bearer GitHub token required (`Authorization: Bearer …` or `X-GitHub-Token`):
+Bearer GitHub token required (`Authorization: Bearer …`):
 
 - `GET /v1/me` — `{id, login}`
 - `GET /v1/repos` — `{repos: [<id>, …]}` intersection of Masters on disk

@@ -96,7 +96,7 @@ still answers but no hook uses it.
 |------|------|------|
 | `POST /webhook/github` | `X-Hub-Signature-256` (`sha256=<hex>`) | store `issues` and `issue_comment` events (see [Write rules](#write-rules)); `ping`, other events and pull request comments return 200 without write |
 | `GET /health` | none | liveness (`ok`) |
-| `GET /v1/me` | `Authorization: Bearer` or `X-GitHub-Token` | `{id, login}` from GitHub `GET /user` |
+| `GET /v1/me` | `Authorization: Bearer` | `{id, login}` from GitHub `GET /user` |
 | `GET /v1/repos` | same | `{repos: [<id>, …]}` — intersection of on-disk Masters and token-accessible GitHub repos |
 | `GET /v1/repos/{id}/issues` | same | `{repo_id, revision, issues: […]}` if the token may access that repo; **403** if not (no 404 leak). A repo with no deliveries yet answers an empty export and is not created. Bare `GET /v1/repos/{id}` also exports |
 

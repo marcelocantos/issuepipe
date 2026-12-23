@@ -52,6 +52,7 @@ func main() {
 			Retention: retention,
 		},
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
 	go func() {
 		sig := make(chan os.Signal, 1)

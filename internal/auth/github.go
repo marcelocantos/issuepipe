@@ -10,8 +10,12 @@ package auth
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -36,12 +40,97 @@ type GitHub struct {
 
 	mu    sync.Mutex
 	cache map[string]cacheEntry
+	// reads caches the per-repository issues probe (CanReadIssues), keyed
+	// by token hash and repository id.
+	reads map[readKey]readEntry
+	// sem bounds concurrent calls to GitHub made for uncached lookups, so a
+	// flood of well-formed fake tokens cannot turn into a flood of GitHub
+	// requests (and a rate-limit on the Master's own address).
+	semOnce sync.Once
+	sem     chan struct{}
 }
+
+// Limits on the lookup path. A stranger can send any number of bearer
+// tokens; each uncached one costs GitHub calls, so shape is checked first,
+// failures are remembered, and concurrency and memory are bounded.
+const (
+	// maxConcurrentLookups bounds simultaneous uncached lookups.
+	maxConcurrentLookups = 8
+	// maxCacheEntries bounds each cache; past it, expired entries are
+	// dropped and, if that is not enough, the cache is cleared.
+	maxCacheEntries = 10000
+	// failureTTL is how long a rejected token is remembered. GitHub's own
+	// 401 is not going to change for a token in a minute.
+	failureTTL = 60 * time.Second
+	// transientTTL is how long a GitHub 5xx, network failure or rate limit
+	// is remembered, short so a blip does not lock a valid user out.
+	transientTTL = 5 * time.Second
+	// minTokenLen and maxTokenLen bracket real GitHub tokens: the shortest
+	// are 40-character legacy hex tokens, the longest fine-grained
+	// github_pat_ tokens (about 93 characters), with headroom.
+	minTokenLen = 20
+	maxTokenLen = 255
+)
+
+// errUnauthorized is GitHub rejecting the token.
+var errUnauthorized = errors.New("github 401: invalid token")
+
+// ErrBadToken marks a bearer value that cannot be a GitHub token. No call
+// to GitHub is made for it.
+var ErrBadToken = errors.New("malformed token")
+
+// ErrBusy means too many uncached lookups are in flight; the caller should
+// retry shortly.
+var ErrBusy = errors.New("too many concurrent GitHub lookups")
 
 type cacheEntry struct {
 	user    User
 	repoIDs map[int64]struct{}
+	err     error // set for a remembered failure
 	until   time.Time
+}
+
+type readKey struct {
+	token string // hash
+	repo  int64
+}
+
+type readEntry struct {
+	ok    bool
+	until time.Time
+}
+
+// tokenKey is the cache key for token: its SHA-256, so the raw token is
+// never a map key (and never sits in a heap dump of the map).
+func tokenKey(token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(sum[:])
+}
+
+// ValidTokenShape reports whether token could be a GitHub token: printable
+// token characters only and a plausible length. Real tokens (ghp_, gho_,
+// ghu_, ghs_, ghr_, github_pat_ and 40-hex legacy ones) all pass.
+func ValidTokenShape(token string) bool {
+	if len(token) < minTokenLen || len(token) > maxTokenLen {
+		return false
+	}
+	for i := 0; i < len(token); i++ {
+		c := token[i]
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-' || c == '.') {
+			return false
+		}
+	}
+	return true
+}
+
+func (g *GitHub) acquire() (release func(), err error) {
+	g.semOnce.Do(func() { g.sem = make(chan struct{}, maxConcurrentLookups) })
+	select {
+	case g.sem <- struct{}{}:
+		return func() { <-g.sem }, nil
+	default:
+		return nil, ErrBusy
+	}
 }
 
 func (g *GitHub) base() string {
@@ -67,16 +156,25 @@ func (g *GitHub) ttl() time.Duration {
 
 // Resolve authenticates token and returns the user plus the set of
 // repository numeric IDs the user can currently access (public + private
-// via GET /user/repos). Empty token fails.
+// via GET /user/repos). Empty or malformed tokens fail without calling
+// GitHub; failures are cached briefly.
 func (g *GitHub) Resolve(ctx context.Context, token string) (User, map[int64]struct{}, error) {
 	if token == "" {
 		return User{}, nil, fmt.Errorf("empty token")
 	}
+	if !ValidTokenShape(token) {
+		return User{}, nil, ErrBadToken
+	}
+	key := tokenKey(token)
 	g.mu.Lock()
 	if g.cache == nil {
 		g.cache = make(map[string]cacheEntry)
 	}
-	if e, ok := g.cache[token]; ok && time.Now().Before(e.until) {
+	if e, ok := g.cache[key]; ok && time.Now().Before(e.until) {
+		if e.err != nil {
+			g.mu.Unlock()
+			return User{}, nil, e.err
+		}
 		// copy map
 		ids := make(map[int64]struct{}, len(e.repoIDs))
 		for id := range e.repoIDs {
@@ -88,6 +186,37 @@ func (g *GitHub) Resolve(ctx context.Context, token string) (User, map[int64]str
 	}
 	g.mu.Unlock()
 
+	release, err := g.acquire()
+	if err != nil {
+		return User{}, nil, err
+	}
+	defer release()
+
+	user, ids, err := g.lookup(ctx, token)
+	if err != nil {
+		ttl := transientTTL
+		if errors.Is(err, errUnauthorized) {
+			ttl = failureTTL
+		}
+		g.mu.Lock()
+		g.pruneLocked()
+		g.cache[key] = cacheEntry{err: err, until: time.Now().Add(ttl)}
+		g.mu.Unlock()
+		return User{}, nil, err
+	}
+
+	g.mu.Lock()
+	g.pruneLocked()
+	g.cache[key] = cacheEntry{
+		user:    user,
+		repoIDs: ids,
+		until:   time.Now().Add(g.ttl()),
+	}
+	g.mu.Unlock()
+	return user, ids, nil
+}
+
+func (g *GitHub) lookup(ctx context.Context, token string) (User, map[int64]struct{}, error) {
 	user, err := g.fetchUser(ctx, token)
 	if err != nil {
 		return User{}, nil, err
@@ -96,15 +225,90 @@ func (g *GitHub) Resolve(ctx context.Context, token string) (User, map[int64]str
 	if err != nil {
 		return User{}, nil, err
 	}
+	return user, ids, nil
+}
 
+// pruneLocked keeps the caches bounded. Caller holds g.mu.
+func (g *GitHub) pruneLocked() {
+	now := time.Now()
+	if len(g.cache) >= maxCacheEntries {
+		for k, e := range g.cache {
+			if !now.Before(e.until) {
+				delete(g.cache, k)
+			}
+		}
+		if len(g.cache) >= maxCacheEntries {
+			g.cache = make(map[string]cacheEntry)
+		}
+	}
+	if g.reads == nil {
+		g.reads = make(map[readKey]readEntry)
+	}
+	if len(g.reads) >= maxCacheEntries {
+		for k, e := range g.reads {
+			if !now.Before(e.until) {
+				delete(g.reads, k)
+			}
+		}
+		if len(g.reads) >= maxCacheEntries {
+			g.reads = make(map[readKey]readEntry)
+		}
+	}
+}
+
+// CanReadIssues reports whether token can read repoID's issues, by asking
+// GitHub for one issue with the caller's own token. Appearing in
+// /user/repos is not enough: an organisation member's listing can include
+// repositories the token's scope or an organisation policy hides. The answer
+// is cached for the TTL, keyed by token hash and repository.
+func (g *GitHub) CanReadIssues(ctx context.Context, token string, repoID int64) (bool, error) {
+	if !ValidTokenShape(token) {
+		return false, ErrBadToken
+	}
+	key := readKey{token: tokenKey(token), repo: repoID}
 	g.mu.Lock()
-	g.cache[token] = cacheEntry{
-		user:    user,
-		repoIDs: ids,
-		until:   time.Now().Add(g.ttl()),
+	if g.reads == nil {
+		g.reads = make(map[readKey]readEntry)
+	}
+	if e, ok := g.reads[key]; ok && time.Now().Before(e.until) {
+		g.mu.Unlock()
+		return e.ok, nil
 	}
 	g.mu.Unlock()
-	return user, ids, nil
+
+	release, err := g.acquire()
+	if err != nil {
+		return false, err
+	}
+	defer release()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
+		fmt.Sprintf("%s/repositories/%d/issues?per_page=1&state=all", g.base(), repoID), nil)
+	if err != nil {
+		return false, err
+	}
+	g.setHeaders(req, token)
+	resp, err := g.client().Do(req)
+	if err != nil {
+		return false, err
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+	_ = resp.Body.Close()
+	var ok bool
+	switch {
+	case resp.StatusCode == http.StatusOK:
+		ok = true
+	case resp.StatusCode == http.StatusUnauthorized, resp.StatusCode == http.StatusForbidden,
+		resp.StatusCode == http.StatusNotFound, resp.StatusCode == http.StatusGone:
+		ok = false
+	default:
+		return false, fmt.Errorf("github /repositories/%d/issues status %d", repoID, resp.StatusCode)
+	}
+	g.mu.Lock()
+	g.pruneLocked()
+	g.reads[key] = readEntry{ok: ok, until: time.Now().Add(g.ttl())}
+	g.mu.Unlock()
+	return ok, nil
 }
 
 // CanAccess reports whether token may read repoID.
@@ -120,7 +324,7 @@ func (g *GitHub) CanAccess(ctx context.Context, token string, repoID int64) (boo
 // Invalidate drops cache for token (e.g. after 401).
 func (g *GitHub) Invalidate(token string) {
 	g.mu.Lock()
-	delete(g.cache, token)
+	delete(g.cache, tokenKey(token))
 	g.mu.Unlock()
 }
 
@@ -136,7 +340,7 @@ func (g *GitHub) fetchUser(ctx context.Context, token string) (User, error) {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusUnauthorized {
-		return User{}, fmt.Errorf("github 401: invalid token")
+		return User{}, errUnauthorized
 	}
 	if resp.StatusCode != http.StatusOK {
 		return User{}, fmt.Errorf("github /user status %d", resp.StatusCode)
@@ -183,7 +387,7 @@ func (g *GitHub) fetchRepoIDs(ctx context.Context, token string) (map[int64]stru
 		decErr := json.NewDecoder(resp.Body).Decode(&repos)
 		_ = resp.Body.Close()
 		if resp.StatusCode == http.StatusUnauthorized {
-			return nil, fmt.Errorf("github 401: invalid token")
+			return nil, errUnauthorized
 		}
 		if resp.StatusCode != http.StatusOK {
 			return nil, fmt.Errorf("github /user/repos status %d", resp.StatusCode)
@@ -211,16 +415,14 @@ func (g *GitHub) setHeaders(req *http.Request, token string) {
 	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
 }
 
-// BearerToken extracts the Authorization: Bearer value.
+// BearerToken extracts the Authorization: Bearer value. (X-GitHub-Token is
+// not accepted: nothing used it, and a second credential header doubles what
+// proxies and logs must scrub.)
 func BearerToken(r *http.Request) string {
 	h := r.Header.Get("Authorization")
 	const p = "Bearer "
 	if len(h) > len(p) && (h[:7] == "Bearer " || h[:7] == "bearer ") {
 		return h[len(p):]
-	}
-	// Also accept X-GitHub-Token for simple clients.
-	if t := r.Header.Get("X-GitHub-Token"); t != "" {
-		return t
 	}
 	return ""
 }

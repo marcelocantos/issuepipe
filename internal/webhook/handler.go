@@ -10,8 +10,16 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/marcelocantos/issuepipe/internal/ratelog"
 	"github.com/marcelocantos/issuepipe/internal/store"
 )
+
+// rejectLog limits the log lines a stranger can trigger by posting bad
+// signatures or payloads.
+var rejectLog ratelog.RateLog
+
+// bodyReadTimeout bounds how long a client may take to send the body.
+const bodyReadTimeout = 15 * time.Second
 
 // Handler serves GitHub issues and issue_comment webhooks into a
 // store.Catalog.
@@ -34,6 +42,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if max <= 0 {
 		max = 1 << 20
 	}
+	// A slow sender must not hold the connection (best effort: not every
+	// ResponseWriter supports deadlines).
+	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(bodyReadTimeout))
 	body, err := io.ReadAll(io.LimitReader(r.Body, max+1))
 	if err != nil {
 		http.Error(w, "read body", http.StatusBadRequest)
@@ -45,7 +56,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	sig := r.Header.Get("X-Hub-Signature-256")
 	if err := VerifySignature(h.Secret, body, sig); err != nil {
-		log.Printf("webhook: reject signature: %v", err)
+		rejectLog.Printf("webhook: reject signature: %v", err)
 		http.Error(w, "invalid signature", http.StatusUnauthorized)
 		return
 	}
@@ -59,7 +70,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	res, err := Apply(h.Catalog, event, body, h.now())
 	if errors.Is(err, ErrBadPayload) {
-		log.Printf("webhook: %v", err)
+		rejectLog.Printf("webhook: %v", err)
 		http.Error(w, "bad payload", http.StatusBadRequest)
 		return
 	}

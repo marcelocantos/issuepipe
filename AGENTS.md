@@ -40,4 +40,4 @@ internal/api      /v1 JSON export
 ```
 
 Do not document a localhost sqlpipe Replica pipeline; HEAD’s read path is
-`GET /v1/…` with `Authorization: Bearer` (or `X-GitHub-Token`).
+`GET /v1/…` with `Authorization: Bearer`.
