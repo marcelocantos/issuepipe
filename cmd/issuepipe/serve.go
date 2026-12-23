@@ -94,6 +94,10 @@ func listen(args serveArgs) (*listener, error) {
 	srv := &http.Server{
 		Handler:           mux,
 		ReadHeaderTimeout: 10 * time.Second,
+		// Fly's proxy drops an idle connection at 60 s; a keep-alive one
+		// that outlives that is dead weight. (No WriteTimeout: the car
+		// pipe's long poll answers after up to 25 s.)
+		IdleTimeout: 90 * time.Second,
 	}
 	go func() {
 		if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
