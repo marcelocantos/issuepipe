@@ -109,6 +109,7 @@ type Telemetry struct {
 	// newer connection may evict. An evicted one counts in open and perVIN
 	// until its handler returns.
 	sockets      map[string][]*socket
+	peersSeen    map[string]bool
 	refused      atomic.Int64
 	notPeerCount atomic.Int64
 	// refusals and handshakes are the public port's log lines, each kind
@@ -161,12 +162,36 @@ func (t *Telemetry) proxyPolicy() (proxyproto.ConnPolicyFunc, error) {
 		}
 		for _, n := range nets {
 			if n.Contains(ip) {
+				t.notePeer(ip)
 				return proxyproto.REQUIRE, nil
 			}
 		}
 		t.notPeer.Printf("telemetry: dropped a connection from %s, outside the PROXY peers (%d so far); if this is Fly's proxy, set TESLA_TELEMETRY_PROXY_PEERS to its range", ip, t.notPeerCount.Add(1))
 		return proxyproto.REJECT, fmt.Errorf("%w: not a PROXY peer", proxyproto.ErrInvalidUpstream)
 	}, nil
+}
+
+// maxPeersNoted bounds the peers noted: a peer in the allowed ranges is
+// Fly's proxy (or a neighbour), so few distinct ones are expected.
+const maxPeersNoted = 16
+
+// notePeer logs each accepted PROXY peer address the first time it is seen
+// (the first maxPeersNoted of them), so the proxy's real source can be read
+// off the log and the allowed ranges narrowed to it.
+func (t *Telemetry) notePeer(ip net.IP) {
+	key := ip.String()
+	t.mu.Lock()
+	if t.peersSeen == nil {
+		t.peersSeen = map[string]bool{}
+	}
+	fresh := !t.peersSeen[key] && len(t.peersSeen) < maxPeersNoted
+	if fresh {
+		t.peersSeen[key] = true
+	}
+	t.mu.Unlock()
+	if fresh {
+		log.Printf("telemetry: PROXY peer %s accepted (first connection from this address)", key)
+	}
 }
 
 // proxyV2Only refuses a v1 (text) header: Fly sends v2, and the config says

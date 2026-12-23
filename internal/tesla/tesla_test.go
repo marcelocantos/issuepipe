@@ -799,6 +799,20 @@ func TestDroppedPeerIsLoggedWithItsAddress(t *testing.T) {
 	}
 }
 
+func TestAcceptedPeerIsLoggedOnce(t *testing.T) {
+	var buf lockedBuf
+	old := log.Writer()
+	log.SetOutput(&buf)
+	defer log.SetOutput(old)
+	r := newRigWith(t, func(tel *tesla.Telemetry) { tel.ProxyProtocol = true }, testVIN)
+	for i := 0; i < 3; i++ {
+		closedSoon(t, r.addr, proxyHeader(t, 2, "203.0.113.5"))
+	}
+	if n := strings.Count(buf.String(), "PROXY peer 127.0.0.1 accepted"); n != 1 {
+		t.Errorf("accepted peer logged %d times, want once; log: %q", n, buf.String())
+	}
+}
+
 func TestModeNamesTheConfiguredPeers(t *testing.T) {
 	def := (&tesla.Telemetry{ProxyProtocol: true}).Mode()
 	set := (&tesla.Telemetry{ProxyProtocol: true, ProxyPeers: []string{"172.19.0.0/16", "198.51.100.9"}}).Mode()
