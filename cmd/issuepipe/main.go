@@ -8,9 +8,11 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"os"
 	"os/signal"
 	"syscall"
@@ -20,6 +22,7 @@ import (
 	"github.com/marcelocantos/issuepipe/internal/backfill"
 	"github.com/marcelocantos/issuepipe/internal/config"
 	"github.com/marcelocantos/issuepipe/internal/store"
+	"github.com/marcelocantos/issuepipe/internal/tesla"
 )
 
 func main() {
@@ -67,11 +70,19 @@ func main() {
 	}
 	defer catalog.Close()
 
+	cars, err := tesla.OpenStore(cfg.DataDir)
+	if err != nil {
+		log.Fatalf("car store: %v", err)
+	}
+	defer cars.Close()
+
 	args := serveArgs{
 		ListenAddr:    cfg.ListenAddr,
 		Catalog:       catalog,
 		WebhookSecret: cfg.WebhookSecret,
 		GitHub:        &auth.GitHub{BaseURL: cfg.GitHubAPI},
+		Cars:          cars,
+		CarToken:      cfg.CarPipeToken,
 	}
 	if cfg.BackfillOnStart && cfg.GitHubToken != "" {
 		args.Runner = &backfill.Runner{
@@ -90,12 +101,48 @@ func main() {
 	}
 	log.Printf("issuepipe listening on %s (data=%s)", ln.BaseURL, cfg.DataDir)
 
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	if cfg.TeslaCertPEM != "" {
+		startTelemetry(ctx, cfg.TeslaTelemetryAddr, cfg.TeslaCertPEM, cfg.TeslaKeyPEM, cfg.TeslaVINs, cars)
+	}
+
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
 	<-sig
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	stop()
+	shut, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	_ = ln.Server.Shutdown(ctx)
+	_ = ln.Server.Shutdown(shut)
+}
+
+// startTelemetry serves the cars' mutual-TLS stream on its own raw TCP
+// port. A bad certificate or a busy port is fatal: a deploy that cannot
+// take the stream must not look healthy.
+func startTelemetry(ctx context.Context, addr, certPEM, keyPEM string, allowed []string, cars *tesla.Store) {
+	cert, err := tls.X509KeyPair([]byte(certPEM), []byte(keyPEM))
+	if err != nil {
+		log.Fatalf("telemetry certificate: %v", err)
+	}
+	cas, err := tesla.TeslaClientCAs()
+	if err != nil {
+		log.Fatalf("telemetry: %v", err)
+	}
+	vins := make(map[string]bool, len(allowed))
+	for _, v := range allowed {
+		vins[v] = true
+	}
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		log.Fatalf("telemetry listen: %v", err)
+	}
+	t := &tesla.Telemetry{Store: cars, VINs: vins, ClientCAs: cas, Certificate: cert}
+	log.Printf("tesla telemetry listening on %s (%d cars allowed)", addr, len(vins))
+	go func() {
+		if err := t.Serve(ctx, ln); err != nil {
+			log.Fatalf("telemetry: %v", err)
+		}
+	}()
 }
 
 const helpText = `issuepipe — Fly-hosted sqlpipe Master for GitHub issue webhooks
@@ -133,6 +180,11 @@ FLY MODE ENVIRONMENT:
     GITHUB_TOKEN              Optional. Token for cold-start backfill poll
     GITHUB_API                API base (default https://api.github.com)
     BACKFILL_ON_START         true/false (default true)
+    TESLA_TELEMETRY_ADDR      Car telemetry mTLS bind (default :8443)
+    TESLA_TELEMETRY_CERT      Telemetry server certificate chain, PEM
+    TESLA_TELEMETRY_KEY       Telemetry server private key, PEM
+    TESLA_VINS                Allowed cars, comma separated
+    JEVONS_CAR_TOKEN          Bearer secret for POST /v1/pipe/car
 
 Endpoints:
     POST /webhook/github      issues and issue_comment webhooks (HMAC)
@@ -141,6 +193,10 @@ Endpoints:
     GET  /v1/repos            Authorized Master repo ids for the token
     GET  /v1/repos/{id}/issues  Issues with comments, revision and tombstones,
                               if the token may access the repo
+    GET  /.well-known/appspecific/com.tesla.3p.public-key.pem
+                              Tesla Fleet API app public key
+    POST /v1/pipe/car         car.db sqlpipe exchange (Bearer JEVONS_CAR_TOKEN)
+    TESLA_TELEMETRY_ADDR      Tesla Fleet Telemetry, raw TCP + mutual TLS
 `
 
 const agentGuide = `# issuepipe agent guide

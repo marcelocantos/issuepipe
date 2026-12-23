@@ -69,9 +69,8 @@ func TestPerRepoPartitionAndMaster(t *testing.T) {
 	// Same Master is ready to serve Replicas (HandleMessage surface).
 	// Empty bucket-hash from a fresh replica should not panic.
 	_ = sqlpipe.BucketHashesMsg{}
-	if a.Master.SchemaVersion() == nil {
-		// SchemaVersion may be empty bytes but method must be callable.
-		t.Log("schema version empty (ok for empty-ish schema fingerprint)")
+	if _, err := a.Master.SchemaVersion(); err != nil {
+		t.Fatalf("schema version: %v", err)
 	}
 }
 

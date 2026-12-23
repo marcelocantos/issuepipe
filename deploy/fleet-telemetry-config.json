@@ -1,0 +1,29 @@
+{
+  "_comment": "Body of POST /api/1/vehicles/fleet_telemetry_config, sent through tesla-http-proxy (it signs the config with the app's key). vins and exp are filled in when it is sent; ca is deploy/tesla-telemetry-ca.pem. docs/tesla.md.",
+  "vins": [],
+  "config": {
+    "hostname": "tesla.marcelocantos.com",
+    "port": 4443,
+    "ca": "",
+    "prefer_typed": true,
+    "exp": 0,
+    "alert_types": [],
+    "fields": {
+      "VehicleName": { "interval_seconds": 3600 },
+      "Gear": { "interval_seconds": 10 },
+      "Location": { "interval_seconds": 60 },
+      "DestinationName": { "interval_seconds": 30 },
+      "DestinationLocation": { "interval_seconds": 300 },
+      "MinutesToArrival": { "interval_seconds": 60 },
+      "MilesToArrival": { "interval_seconds": 60 },
+      "RouteTrafficMinutesDelay": { "interval_seconds": 120 },
+      "ExpectedEnergyPercentAtTripArrival": { "interval_seconds": 120 },
+      "Soc": { "interval_seconds": 300, "minimum_delta": 1 },
+      "BatteryLevel": { "interval_seconds": 300, "minimum_delta": 1 },
+      "EstBatteryRange": { "interval_seconds": 300, "minimum_delta": 2 },
+      "DetailedChargeState": { "interval_seconds": 10 },
+      "TimeToFullCharge": { "interval_seconds": 300 },
+      "ChargeLimitSoc": { "interval_seconds": 3600 }
+    }
+  }
+}

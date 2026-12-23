@@ -31,6 +31,21 @@ primary_region = "syd"
     timeout = "2s"
     path = "/health"
 
+# Tesla Fleet Telemetry (docs/tesla.md): raw TCP with no Fly handler, so
+# the car's mutual TLS reaches the process untouched and its client
+# certificate is verified there. A raw TCP service needs a dedicated IPv4
+# (fly ips allocate-v4, US$2/month): shared IPv4 only carries http/tls
+# handlers. The process listens only when TESLA_TELEMETRY_CERT/KEY are set.
+[[services]]
+  internal_port = 8443
+  protocol = "tcp"
+  auto_start_machines = true
+  auto_stop_machines = "off"
+  min_machines_running = 1
+
+  [[services.ports]]
+    port = 4443
+
 [mounts]
   source = "issuepipe_data"
   destination = "/data"

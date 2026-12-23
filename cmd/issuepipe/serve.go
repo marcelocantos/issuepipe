@@ -15,6 +15,7 @@ import (
 	"github.com/marcelocantos/issuepipe/internal/auth"
 	"github.com/marcelocantos/issuepipe/internal/backfill"
 	"github.com/marcelocantos/issuepipe/internal/store"
+	"github.com/marcelocantos/issuepipe/internal/tesla"
 	"github.com/marcelocantos/issuepipe/internal/webhook"
 )
 
@@ -29,6 +30,10 @@ type serveArgs struct {
 	Runner        *backfill.Runner
 	// BackfillLimit bounds RunForDiscovered. Zero means five minutes.
 	BackfillLimit time.Duration
+	// Cars is car.db, the Tesla telemetry Master (docs/tesla.md), and
+	// CarToken the bearer secret its one replica presents.
+	Cars     *tesla.Store
+	CarToken string
 }
 
 type listener struct {
@@ -78,6 +83,10 @@ func listen(args serveArgs) (*listener, error) {
 		Catalog: args.Catalog,
 		GitHub:  args.GitHub,
 	}))
+	mux.HandleFunc(tesla.PublicKeyPath, tesla.PublicKey)
+	if args.Cars != nil {
+		mux.Handle("/v1/pipe/car", &tesla.PipeHandler{Store: args.Cars, Token: args.CarToken})
+	}
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok"))

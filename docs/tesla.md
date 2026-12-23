@@ -1,0 +1,66 @@
+# Tesla Fleet Telemetry on issuepipe
+
+issuepipe also receives the owner's cars' Fleet Telemetry stream and keeps
+each field's latest value in `car.db`, a sqlpipe Master. The owner's Mac
+(Jevons) is its one replica. Nothing here sends commands to a car.
+
+```
+car ──mTLS, raw TCP :4443──▶ issuepipe (Fly) ── car.db (sqlpipe Master)
+                                                   │ POST /v1/pipe/car
+                                                   ▼  (Bearer, long poll)
+                                     Jevons on the Mac (replica) ──▶ pads
+```
+
+## Pieces
+
+| Piece | Where | What |
+|---|---|---|
+| Public key | `GET /.well-known/appspecific/com.tesla.3p.public-key.pem` | The Fleet API app's command-signing key (prime256v1). Tesla reads it from the app's registered domain. The private half is only in the owner's login keychain. |
+| Telemetry listener | `internal/tesla/telemetry.go`, `TESLA_TELEMETRY_ADDR` (`:8443`), public port 4443 | Terminates the car's mutual TLS itself: the client certificate must chain to Tesla's vehicle CAs (`tesla_prod_ca.crt`, copied from teslamotors/fleet-telemetry) and name a VIN on `TESLA_VINS`. Records are decoded with fleet-telemetry's own `telemetry`, `messages` and `protos` packages and acknowledged as Tesla's server does. |
+| `car.db` | `internal/tesla/store.go`, `$DATA_DIR/car.db` | `vehicle` (one row per VIN: connected, seen_at) and `signal` (one row per VIN and field: kind, value, the car's time). A row is rewritten only when its value changes. |
+| Pipe | `internal/tesla/pipe.go`, `POST /v1/pipe/car` | The sqlpipe exchange for the one replica holding `JEVONS_CAR_TOKEN`. A request with nothing to say waits up to 25 s for the next change. No token configured: 404. |
+
+## Fly
+
+- `fly.toml` adds a `[[services]]` block for internal port 8443 with
+  **no handlers**: Fly's proxy passes the TCP bytes through and never sees
+  the TLS. Fly allows a raw TCP service only on a **dedicated IPv4**
+  (`fly ips allocate-v4 -a issuepipe`, US$2 a month); the shared IPv4
+  carries only the http/tls handlers on 80/443. IPv6 works without it,
+  but a car on a mobile network cannot be assumed to have IPv6.
+- The machine stays on (`auto_stop_machines = "off"`): a stopped machine
+  cannot be woken by a car's raw TCP connection reliably, and the car
+  only retries on its own schedule.
+- Secrets (all set with `tools/tesla-secrets stage`, never typed):
+  `TESLA_TELEMETRY_CERT`, `TESLA_TELEMETRY_KEY`, `TESLA_VINS`,
+  `JEVONS_CAR_TOKEN`. Without the certificate pair the listener does not
+  start and the rest of issuepipe runs as before.
+
+## Certificates
+
+The car checks the server's certificate against the CA given in its
+telemetry config (`ca`), so the server certificate comes from a private
+CA made by `tools/tesla-secrets gen`. The CA certificate is public
+(`deploy/tesla-telemetry-ca.pem`); its key was discarded after signing.
+The server certificate names `tesla.marcelocantos.com` and
+`issuepipe.fly.dev`, so either name works as the config's `hostname`.
+
+## Configuring a car
+
+After the virtual key is paired, the car is told where to stream with
+`POST /api/1/vehicles/fleet_telemetry_config`, sent through Tesla's
+`tesla-http-proxy` on the Mac (it signs the config with the app's private
+key from the keychain). The body is `deploy/fleet-telemetry-config.json`
+with `vins`, `ca` (the CA certificate) and `exp` filled in. The fields are
+the trip, battery and charging set Jevons uses; Location and the
+destination's coordinates stay on the Mac. `minimum_delta` and the
+intervals are Tesla's documented options and were not tested against a
+car yet.
+
+## Not here
+
+- Commands (navigation and so on) go from the Mac through
+  `tesla-http-proxy`, never from Fly. The private key never leaves the
+  owner's keychain.
+- Polling the Fleet API (`vehicle_data`, `vehicle_data_cached`) is the
+  Mac's, with the owner's OAuth token in its keychain.

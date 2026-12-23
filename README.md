@@ -131,6 +131,15 @@ Unauthorized `/v1` calls without a token, or with a token GitHub rejects, are **
   recovers what arrived while the process was down. It does not detect
   deletions.
 
+## Tesla Fleet Telemetry
+
+issuepipe also receives the owner's cars' Fleet Telemetry over mutual TLS
+on its own raw TCP port and keeps each field's latest value in `car.db`,
+a sqlpipe Master that one authenticated replica follows over
+`POST /v1/pipe/car`. It serves the Fleet API app's public key at
+`/.well-known/appspecific/com.tesla.3p.public-key.pem`. See
+[docs/tesla.md](docs/tesla.md).
+
 ## Quick start
 
 ```bash

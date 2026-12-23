@@ -7,7 +7,7 @@ ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates curl g++ make \
  && rm -rf /var/lib/apt/lists/* \
- && curl -fsSL https://go.dev/dl/go1.25.7.linux-amd64.tar.gz \
+ && curl -fsSL https://go.dev/dl/go1.27.4.linux-amd64.tar.gz \
     | tar -C /usr/local -xz
 ENV PATH=/usr/local/go/bin:$PATH
 
@@ -24,6 +24,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
  && rm -rf /var/lib/apt/lists/* \
  && mkdir -p /data
 COPY --from=build /issuepipe /issuepipe
-EXPOSE 8080
+EXPOSE 8080 8443
 ENV LISTEN_ADDR=:8080 DATA_DIR=/data
 CMD ["/issuepipe"]
